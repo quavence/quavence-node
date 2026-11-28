@@ -1579,7 +1579,8 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
         // Check against previous transactions
         // This is done last to help prevent CPU exhaustion denial-of-service attacks.
         PrecomputedTransactionData txdata(tx);
-        if (!CheckInputs(tx, state, view, true, STANDARD_SCRIPT_VERIFY_FLAGS, true, txdata))
+        int64_t nMempoolBlockTime = chainActive.Tip() ? std::max<int64_t>(chainActive.Tip()->GetBlockTime() + 1, GetAdjustedTime()) : GetAdjustedTime();
+        if (!CheckInputs(tx, state, view, true, STANDARD_SCRIPT_VERIFY_FLAGS, true, txdata, NULL, nMempoolBlockTime))
             return false; // state filled in by CheckInputs
 
         // Check again against just the consensus-critical mandatory script
@@ -1591,7 +1592,7 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
         // There is a similar check in CreateNewBlock() to prevent creating
         // invalid blocks, however allowing such transactions into the mempool
         // can be exploited as a DoS attack.
-        if (!CheckInputs(tx, state, view, true, MANDATORY_SCRIPT_VERIFY_FLAGS, true, txdata))
+        if (!CheckInputs(tx, state, view, true, MANDATORY_SCRIPT_VERIFY_FLAGS, true, txdata, NULL, nMempoolBlockTime))
         {
             return error("%s: BUG! PLEASE REPORT THIS! ConnectInputs failed against MANDATORY but not STANDARD flags %s, %s",
                 __func__, hash.ToString(), FormatStateMessage(state));
@@ -2557,6 +2558,8 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
     std::vector<std::pair<uint256, CDiskTxPos> > vPos;
     vPos.reserve(block.vtx.size());
     blockundo.vtxundo.reserve(block.vtx.size() - 1);
+    arith_uint256 total_block_in = 0;
+    arith_uint256 total_block_out = 0;
     std::vector<PrecomputedTransactionData> txdata;
     txdata.reserve(block.vtx.size()); // Required so that pointers to individual PrecomputedTransactionData don't get invalidated
     for (unsigned int i = 0; i < block.vtx.size(); i++)
@@ -2620,6 +2623,11 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
             control.Add(vChecks);
         }
 
+        total_block_out += arith_uint256(static_cast<uint64_t>(tx.GetValueOut()));
+        if (!tx.IsCoinBase()) {
+            total_block_in += arith_uint256(static_cast<uint64_t>(view.GetValueIn(tx)));
+        }
+
         CTxUndo undoDummy;
         if (i > 0) {
             blockundo.vtxundo.push_back(CTxUndo());
@@ -2649,6 +2657,10 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
                                        nActualStakeReward, blockReward),
                                        REJECT_INVALID, "bad-cs-amount");
     }
+
+    CAmount nSubsidy = block.IsProofOfStake() ? GetProofOfStakeSubsidy(pindex->nHeight) : GetProofOfWorkSubsidy();
+    if (total_block_out > total_block_in + arith_uint256(static_cast<uint64_t>(nSubsidy)))
+        return state.DoS(100, error("ConnectBlock(): total block output exceeds inputs plus subsidy"), REJECT_INVALID, "bad-blk-inflation");
 
     // Set proof-of-stake hash modifier
     pindex->nStakeModifier = ComputeStakeModifier(pindex->pprev, block.IsProofOfStake() ? block.vtx[1].vin[0].prevout.hash : block.GetHash());
@@ -3733,7 +3745,10 @@ bool ContextualCheckBlock(const CBlock& block, CValidationState& state, CBlockIn
     if (block.GetHash() == consensusParams.hashGenesisBlock)
         return true;
 
-    const int nHeight = pindexPrev == NULL ? 0 : pindexPrev->nHeight + 1;
+    if (!pindexPrev)
+        return state.DoS(100, error("%s: non-genesis block has null pindexPrev", __func__), REJECT_INVALID, "bad-prevblk");
+
+    const int nHeight = pindexPrev->nHeight + 1;
 
     // Start enforcing BIP113 (Median Time Past) using versionbits logic.
     int nLockTimeFlags = 0;
@@ -3741,7 +3756,7 @@ bool ContextualCheckBlock(const CBlock& block, CValidationState& state, CBlockIn
         nLockTimeFlags |= LOCKTIME_MEDIAN_TIME_PAST;
     }
 
-    int64_t nLockTimeCutoff = (pindexPrev && (nLockTimeFlags & LOCKTIME_MEDIAN_TIME_PAST))
+    int64_t nLockTimeCutoff = (nLockTimeFlags & LOCKTIME_MEDIAN_TIME_PAST)
                               ? pindexPrev->GetPastTimeLimit()
                               : block.GetBlockTime();
     // Check that all transactions are finalized

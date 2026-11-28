@@ -269,4 +269,109 @@ BOOST_AUTO_TEST_CASE(checktxinputs_deterministic_block_time)
 }
 
 
+BOOST_AUTO_TEST_CASE(contextual_check_block_null_parent_rejected)
+{
+    const CChainParams& chainparams = Params(CBaseChainParams::MAIN);
+
+    // 1. Genesis block with null pindexPrev must be accepted
+    CValidationState stateGenesis;
+    bool resGenesis = ContextualCheckBlock(chainparams.GenesisBlock(), stateGenesis, NULL);
+    BOOST_CHECK(resGenesis);
+
+    // 2. Non-genesis block with null pindexPrev must fail closed with bad-prevblk
+    CBlock dummyBlock;
+    dummyBlock.nVersion = 7;
+    dummyBlock.nTime = 1600000000;
+    dummyBlock.nBits = 0x1e0fffff;
+    dummyBlock.nNonce = 12345;
+    CMutableTransaction coinbaseTx;
+    coinbaseTx.nTime = dummyBlock.nTime;
+    coinbaseTx.vin.resize(1);
+    coinbaseTx.vin[0].prevout.SetNull();
+    coinbaseTx.vin[0].scriptSig = CScript() << 100 << CScriptNum(4);
+    coinbaseTx.vout.resize(1);
+    coinbaseTx.vout[0].nValue = 50 * COIN;
+    dummyBlock.vtx.push_back(coinbaseTx);
+
+    CValidationState stateNonGenesis;
+    bool resNonGenesis = ContextualCheckBlock(dummyBlock, stateNonGenesis, NULL);
+    BOOST_CHECK(!resNonGenesis);
+    BOOST_CHECK_EQUAL(stateNonGenesis.GetRejectReason(), "bad-prevblk");
+}
+
+BOOST_AUTO_TEST_CASE(connectblock_inflation_invariant_rejected)
+{
+    const CChainParams& chainparams = Params(CBaseChainParams::MAIN);
+    CCoinsView dummyView;
+    CCoinsViewCache view(&dummyView);
+
+    // Parent transaction funding the input
+    CMutableTransaction parentTx;
+    parentTx.nTime = 1395000000;
+    parentTx.vout.resize(1);
+    parentTx.vout[0].nValue = 10 * COIN;
+    parentTx.vout[0].scriptPubKey = CScript() << OP_TRUE;
+    uint256 parentHash = parentTx.GetHash();
+    view.ModifyCoins(parentHash)->FromTx(parentTx, 100);
+
+    // Create a block attempting inflation
+    CBlock block;
+    block.nVersion = 7;
+    block.nTime = 1395000000; // prior to ProtocolV3
+    block.nBits = 0x1e0fffff;
+    block.nNonce = 0;
+
+    // vtx[0] = coinbase
+    CMutableTransaction cb;
+    cb.nTime = block.nTime;
+    cb.vin.resize(1);
+    cb.vin[0].prevout.SetNull();
+    cb.vin[0].scriptSig = CScript() << 200 << CScriptNum(4);
+    cb.vout.resize(1);
+    cb.vout[0].SetEmpty();
+    block.vtx.push_back(cb);
+
+    // vtx[1] = coinstake attempting to mint 1000 COIN from 10 COIN (exceeds subsidy)
+    CMutableTransaction cs;
+    cs.nTime = block.nTime;
+    cs.vin.resize(1);
+    cs.vin[0].prevout = COutPoint(parentHash, 0);
+    cs.vout.resize(2);
+    cs.vout[0].SetEmpty();
+    cs.vout[1].nValue = 1000 * COIN; // massive inflation
+    cs.vout[1].scriptPubKey = CScript() << OP_TRUE;
+    block.vtx.push_back(cs);
+
+    uint256 hashPrev = uint256S("0x0000000000000000000000000000000000000000000000000000000000000001");
+    block.hashPrevBlock = hashPrev;
+    block.hashMerkleRoot = BlockMerkleRoot(block);
+    view.SetBestBlock(hashPrev);
+
+    CBlockIndex pindexPrev;
+    pindexPrev.phashBlock = &hashPrev;
+    pindexPrev.nHeight = 199;
+    pindexPrev.nTime = block.nTime - 16;
+    pindexPrev.pprev = NULL;
+
+    uint256 hashBlock = block.GetHash();
+    CBlockIndex pindex;
+    pindex.phashBlock = &hashBlock;
+    pindex.nHeight = 200;
+    pindex.nTime = block.nTime;
+    pindex.pprev = &pindexPrev;
+
+    mapBlockIndex[hashPrev] = &pindexPrev;
+    mapBlockIndex[hashBlock] = &pindex;
+
+    CValidationState state;
+    bool res = ConnectBlock(block, state, &pindex, view, chainparams, true);
+
+    mapBlockIndex.erase(hashPrev);
+    mapBlockIndex.erase(hashBlock);
+
+    // Invariant: net emission exceeds subsidy -> MUST reject with bad-blk-inflation
+    BOOST_CHECK(!res);
+    BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-blk-inflation");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
