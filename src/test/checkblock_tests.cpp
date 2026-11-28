@@ -5,6 +5,13 @@
 #include "clientversion.h"
 #include "consensus/validation.h"
 #include "main.h" // For CheckBlock
+#include "chainparams.h"
+#include "coins.h"
+#include "consensus/merkle.h"
+#include "key.h"
+#include "script/standard.h"
+#include "arith_uint256.h"
+
 #include "primitives/block.h"
 #include "test/test_bitcoin.h"
 #include "utiltime.h"
@@ -63,5 +70,203 @@ BOOST_AUTO_TEST_CASE(May15)
 
     SetMockTime(0);
 }
+
+
+BOOST_AUTO_TEST_CASE(fchecked_signature_bypass_attack_rejected)
+{
+    const CChainParams& chainparams = Params(CBaseChainParams::MAIN);
+    CBlock block;
+    block.nVersion = 7;
+    block.nTime = 1500000000;
+    block.nBits = 0x1e0ffff0;
+    block.nNonce = 0;
+
+    // PoS block requires: vtx[0] = coinbase with empty output, vtx[1] = coinstake
+    CMutableTransaction coinbaseTx;
+    coinbaseTx.nTime = block.nTime;
+    coinbaseTx.vin.resize(1);
+    coinbaseTx.vin[0].prevout.SetNull();
+    coinbaseTx.vin[0].scriptSig = CScript() << 486604799 << CScriptNum(4);
+    coinbaseTx.vout.resize(1);
+    coinbaseTx.vout[0].SetEmpty();
+    block.vtx.push_back(coinbaseTx);
+
+    CMutableTransaction coinstakeTx;
+    coinstakeTx.nTime = block.nTime;
+    coinstakeTx.vin.resize(1);
+    coinstakeTx.vin[0].prevout = COutPoint(uint256S("1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"), 0);
+    coinstakeTx.vout.resize(2);
+    coinstakeTx.vout[0].SetEmpty();
+    CKey key;
+    key.MakeNewKey(true);
+    coinstakeTx.vout[1].scriptPubKey = GetScriptForDestination(key.GetPubKey().GetID());
+    coinstakeTx.vout[1].nValue = 10 * COIN;
+    block.vtx.push_back(coinstakeTx);
+
+    // Compute valid merkle root so that merkle root check passes
+    bool mutated = false;
+    block.hashMerkleRoot = BlockMerkleRoot(block, &mutated);
+
+    // Intentionally provide invalid / empty signature for PoS block
+    block.vchBlockSig.clear();
+
+    CValidationState state;
+
+    // Step A: Call CheckBlock with fCheckSig = false
+    bool res1 = CheckBlock(block, state, chainparams.GetConsensus(), true, true, false);
+    BOOST_CHECK_MESSAGE(res1, "CheckBlock without sig check should pass initial checks");
+
+    // CRITICAL SECURITY INVARIANT: fChecked MUST NOT be true because fCheckSig was false!
+    BOOST_CHECK_MESSAGE(!block.fChecked, "block.fChecked MUST remain false when fCheckSig=false");
+
+    // Step B: Now call CheckBlock with fCheckSig = true
+    // If fChecked were true, it would erroneously return true without checking signature.
+    // Since fChecked is false, it MUST evaluate CheckBlockSignature and reject the block!
+    CValidationState state2;
+    bool res2 = CheckBlock(block, state2, chainparams.GetConsensus(), false, true, true);
+    BOOST_CHECK_MESSAGE(!res2, "CheckBlock with fCheckSig=true MUST reject invalid/missing signature");
+    BOOST_CHECK_EQUAL(state2.GetRejectReason(), "bad-block-signature");
+}
+
+BOOST_AUTO_TEST_CASE(pow_coinstake_at_index_ge_2_rejected)
+{
+    const CChainParams& chainparams = Params(CBaseChainParams::MAIN);
+    CBlock block;
+    block.nVersion = 7;
+    block.nTime = 1500000000;
+    block.nBits = 0x1e0ffff0;
+    block.nNonce = 12345;
+
+    // vtx[0] = normal coinbase with reward (PoW block)
+    CMutableTransaction coinbaseTx;
+    coinbaseTx.nTime = block.nTime;
+    coinbaseTx.vin.resize(1);
+    coinbaseTx.vin[0].prevout.SetNull();
+    coinbaseTx.vin[0].scriptSig = CScript() << 486604799 << CScriptNum(4);
+    coinbaseTx.vout.resize(1);
+    coinbaseTx.vout[0].nValue = 50 * COIN;
+    coinbaseTx.vout[0].scriptPubKey = CScript() << OP_TRUE;
+    block.vtx.push_back(coinbaseTx);
+
+    // vtx[1] = normal standard transaction (NOT a coinstake!)
+    CMutableTransaction normalTx;
+    normalTx.nTime = block.nTime;
+    normalTx.vin.resize(1);
+    normalTx.vin[0].prevout = COutPoint(uint256S("1111111111111111111111111111111111111111111111111111111111111111"), 0);
+    normalTx.vout.resize(1);
+    normalTx.vout[0].nValue = 10 * COIN;
+    normalTx.vout[0].scriptPubKey = CScript() << OP_TRUE;
+    block.vtx.push_back(normalTx);
+
+    // Because vtx[1] is NOT coinstake, block.IsProofOfStake() returns FALSE!
+    BOOST_CHECK(!block.IsProofOfStake());
+
+    // vtx[2] = malicious coinstake transaction injected into PoW block at index 2
+    CMutableTransaction evilCoinstakeTx;
+    evilCoinstakeTx.nTime = block.nTime;
+    evilCoinstakeTx.vin.resize(1);
+    evilCoinstakeTx.vin[0].prevout = COutPoint(uint256S("2222222222222222222222222222222222222222222222222222222222222222"), 0);
+    evilCoinstakeTx.vout.resize(2);
+    evilCoinstakeTx.vout[0].SetEmpty(); // IsCoinStake requires vout[0].IsEmpty() and vin not null
+    evilCoinstakeTx.vout[1].nValue = 20 * COIN;
+    evilCoinstakeTx.vout[1].scriptPubKey = CScript() << OP_TRUE;
+    block.vtx.push_back(evilCoinstakeTx);
+
+    BOOST_CHECK(block.vtx[2].IsCoinStake());
+
+    bool mutated = false;
+    block.hashMerkleRoot = BlockMerkleRoot(block, &mutated);
+
+    CValidationState state;
+    bool res = CheckBlock(block, state, chainparams.GetConsensus(), false, true, false);
+
+    // CRITICAL SECURITY INVARIANT: Must reject coinstake at index >= 2 even in PoW blocks!
+    BOOST_CHECK_MESSAGE(!res, "CheckBlock MUST reject coinstake at index >= 2 in PoW block");
+    BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-cs-multiple");
+}
+
+BOOST_AUTO_TEST_CASE(checktxinputs_signed_overflow_prevention)
+{
+    const Consensus::Params& params = Params(CBaseChainParams::MAIN).GetConsensus();
+    CCoinsView dummyView;
+    CCoinsViewCache view(&dummyView);
+
+    // Set up a parent transaction with an output of MAX_MONEY
+    CMutableTransaction parentTx1;
+    parentTx1.nTime = 1000000;
+    parentTx1.vout.resize(1);
+    parentTx1.vout[0].nValue = MAX_MONEY;
+    parentTx1.vout[0].scriptPubKey = CScript() << OP_TRUE;
+    uint256 hash1 = parentTx1.GetHash();
+    view.ModifyCoins(hash1)->FromTx(parentTx1, 100);
+
+    // Set up a second parent transaction with an output of 1 satoshi
+    CMutableTransaction parentTx2;
+    parentTx2.nTime = 1000000;
+    parentTx2.vout.resize(1);
+    parentTx2.vout[0].nValue = 1;
+    parentTx2.vout[0].scriptPubKey = CScript() << OP_TRUE;
+    uint256 hash2 = parentTx2.GetHash();
+    view.ModifyCoins(hash2)->FromTx(parentTx2, 100);
+
+    // Spending transaction references both inputs: total inputs = MAX_MONEY + 1
+    CMutableTransaction spendingTx;
+    spendingTx.nVersion = 1;
+    spendingTx.nTime = 2000000;
+    spendingTx.vin.resize(2);
+    spendingTx.vin[0].prevout = COutPoint(hash1, 0);
+    spendingTx.vin[1].prevout = COutPoint(hash2, 0);
+    spendingTx.vout.resize(1);
+    spendingTx.vout[0].nValue = 1000;
+    spendingTx.vout[0].scriptPubKey = CScript() << OP_TRUE;
+
+    CValidationState state;
+    bool res = Consensus::CheckTxInputs(spendingTx, state, view, 101, params);
+
+    // CRITICAL SECURITY INVARIANT: Total input value exceeding MAX_MONEY must be rejected without signed integer overflow
+    BOOST_CHECK(!res);
+    BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-txns-inputvalues-outofrange");
+}
+
+BOOST_AUTO_TEST_CASE(checktxinputs_deterministic_block_time)
+{
+    const Consensus::Params& params = Params(CBaseChainParams::MAIN).GetConsensus();
+    CCoinsView dummyView;
+    CCoinsViewCache view(&dummyView);
+
+    // Parent transaction at time T_parent = 1600000000
+    CMutableTransaction parentTx;
+    parentTx.nTime = 1600000000;
+    parentTx.vout.resize(1);
+    parentTx.vout[0].nValue = 50 * COIN;
+    parentTx.vout[0].scriptPubKey = CScript() << OP_TRUE;
+    uint256 parentHash = parentTx.GetHash();
+    view.ModifyCoins(parentHash)->FromTx(parentTx, 100);
+
+    // Spending v2 transaction with nTime = 0
+    CMutableTransaction tx;
+    tx.nVersion = CTransaction::MAX_STANDARD_VERSION;
+    tx.nTime = 0; // unversioned time
+    tx.vin.resize(1);
+    tx.vin[0].prevout = COutPoint(parentHash, 0);
+    tx.vout.resize(1);
+    tx.vout[0].nValue = 49 * COIN;
+    tx.vout[0].scriptPubKey = CScript() << OP_TRUE;
+
+    // Case A: nBlockTime is earlier than parent tx time (1590000000 < 1600000000)
+    // Must reject with bad-txns-time-earlier-than-input deterministically
+    CValidationState stateA;
+    int64_t nDeterministicBlockTimeA = 1590000000;
+    bool resA = Consensus::CheckTxInputs(tx, stateA, view, 101, params, nDeterministicBlockTimeA);
+    BOOST_CHECK(!resA);
+    BOOST_CHECK_EQUAL(stateA.GetRejectReason(), "bad-txns-time-earlier-than-input");
+
+    // Case B: nBlockTime is valid and after parent tx time (1610000000 >= 1600000000)
+    CValidationState stateB;
+    int64_t nDeterministicBlockTimeB = 1610000000;
+    bool resB = Consensus::CheckTxInputs(tx, stateB, view, 101, params, nDeterministicBlockTimeB);
+    BOOST_CHECK(resB);
+}
+
 
 BOOST_AUTO_TEST_SUITE_END()
