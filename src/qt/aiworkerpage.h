@@ -158,6 +158,7 @@ private:
     QTimer *diffusionWatchdogTimer;
     QString currentDiffusionOutputFilename;
     QString currentDiffusionOutputSubfolder;
+    QString currentDiffusionPrompt;
     qint64 diffusionTaskStartTime;
     int currentDiffusionWidth;
     int currentDiffusionHeight;

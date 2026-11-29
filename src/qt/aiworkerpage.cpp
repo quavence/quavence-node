@@ -2593,9 +2593,12 @@ void AIWorkerPage::executeDiffusionTask(const QJsonObject &resultJson)
     diffusionSocketReadBuffer.clear();
     isDiffusionHandshakeComplete = false;
 
-    QString promptText = resultJson.value("prompt").toString().trimmed();
-    if (promptText.isEmpty()) {
-        promptText = "Cybernetic sentinel";
+    currentDiffusionPrompt = resultJson.value("prompt").toString().trimmed();
+    if (currentDiffusionPrompt.isEmpty()) {
+        logMessage(QString("Warning: task %1 has no prompt field for diffusion. Task aborted.").arg(currentTaskId), "WARN");
+        resetDiffusionState();
+        reportTaskFailure(currentTaskId, "INVALID_TASK_PAYLOAD", "Missing prompt in diffusion task", QJsonObject());
+        return;
     }
     currentDiffusionWidth = resultJson.value("width").toInt(1024);
     currentDiffusionHeight = resultJson.value("height").toInt(1024);
@@ -2671,7 +2674,7 @@ void AIWorkerPage::onDiffusionTcpConnected()
     QJsonObject n4;
     n4["class_type"] = "CLIPTextEncode";
     QJsonObject n4In;
-    n4In["text"] = "Cybernetic sentinel";
+    n4In["text"] = currentDiffusionPrompt;
     QJsonArray clipLink;
     clipLink.append("2");
     clipLink.append(0);
@@ -2921,4 +2924,5 @@ void AIWorkerPage::resetDiffusionState()
     isDiffusionHandshakeComplete = false;
     currentDiffusionOutputFilename.clear();
     currentDiffusionOutputSubfolder.clear();
+    currentDiffusionPrompt.clear();
 }
