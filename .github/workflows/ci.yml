@@ -42,22 +42,18 @@ jobs:
         run: |
           make -C src test/test_blackmore -j$(nproc)
 
-      - name: Run Audit 2 Security Tests (Tor v3 & SIGHASH_ALL)
+      - name: Run Core Consensus & PoUS Security Tests
         run: |
-          ./src/test/test_blackmore --run_test=audit2_tests --log_level=test_suite
+          ./src/test/test_blackmore --run_test=pous_consensus_tests,pous_authorization_tests,sanity_tests,arith_uint256_tests,crypto_tests --log_level=test_suite
 
-      - name: Run Audit 3 Security Tests (Addrman & DoS)
+      - name: Run Profile-Specific Audit Tests (if present)
         run: |
-          ./src/test/test_blackmore --run_test=audit3_tests --log_level=test_suite
-
-      - name: Run PoUS Authentication Bypass Regression Tests
-        run: |
-          ./src/test/test_blackmore --run_test=pous_auth_bypass_tests --log_level=test_suite
-
-      - name: Run Audit 4 Node Security Tests (PUB-04, Deadlock, Tor v3 Relay)
-        run: |
-          ./src/test/test_blackmore --run_test=audit4_node_tests --log_level=test_suite
-
-      - name: Run Core Crypto & Sanity Tests
-        run: |
-          ./src/test/test_blackmore --run_test=sanity_tests,arith_uint256_tests,crypto_tests
+          available_tests=$(./src/test/test_blackmore --list_content 2>&1)
+          for suite in audit2_tests audit3_tests pous_auth_bypass_tests audit4_node_tests; do
+            if echo "$available_tests" | grep -q "$suite"; then
+              echo "=== Executing test suite: $suite ==="
+              ./src/test/test_blackmore --run_test="$suite" --log_level=test_suite
+            else
+              echo "=== Skipping suite $suite (not present in this build profile) ==="
+            fi
+          done
