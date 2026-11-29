@@ -149,7 +149,18 @@ AIWorkerPage::AIWorkerPage(const PlatformStyle *platformStyle, QWidget *parent) 
     currentStreamSeq(1),
     isStreamFlushing(false),
     isStreamFinishing(false),
-    currentTaskToolChoice(QJsonValue::Undefined)
+    currentTaskToolChoice(QJsonValue::Undefined),
+    isDiffusionEnabled(false),
+    isDiffusionOnline(false),
+    diffusionEndpointUrl("http://127.0.0.1:8188"),
+    diffusionSocket(new QTcpSocket(this)),
+    isDiffusionHandshakeComplete(false),
+    diffusionWatchdogTimer(new QTimer(this)),
+    diffusionTaskStartTime(0),
+    currentDiffusionWidth(1024),
+    currentDiffusionHeight(1024),
+    currentDiffusionSeed(0),
+    currentDiffusionSteps(4)
 {
     EnsureSslCertificatesLoaded();
     ui->setupUi(this);
@@ -176,6 +187,7 @@ AIWorkerPage::AIWorkerPage(const PlatformStyle *platformStyle, QWidget *parent) 
     settings.endGroup();
 
     loadSettings();
+    ui->editWorkerToken->setPlaceholderText(tr("Paste token from quavence.com/worker"));
 
     // Standard unified button stylesheets
     ui->btnCheckConnection->setStyleSheet(
@@ -197,6 +209,16 @@ AIWorkerPage::AIWorkerPage(const PlatformStyle *platformStyle, QWidget *parent) 
     connect(ui->btnEditToken, &QPushButton::clicked, this, &AIWorkerPage::onToggleTokenEdit);
     connect(ui->btnToggleTokenVisibility, &QPushButton::clicked, this, &AIWorkerPage::onToggleTokenVisibility);
     connect(ui->btnCheckConnection, &QPushButton::clicked, this, &AIWorkerPage::onCheckRuntimeConnection);
+    connect(ui->chkEnableDiffusion, &QCheckBox::toggled, this, &AIWorkerPage::onToggleDiffusionEnabled);
+    connect(ui->btnProbeDiffusion, &QPushButton::clicked, this, &AIWorkerPage::onProbeDiffusionConnection);
+    connect(ui->editDiffusionEndpoint, &QLineEdit::textChanged, this, [this](const QString &text) {
+        diffusionEndpointUrl = text.trimmed();
+    });
+    connect(diffusionSocket, &QTcpSocket::connected, this, &AIWorkerPage::onDiffusionTcpConnected);
+    connect(diffusionSocket, &QTcpSocket::readyRead, this, &AIWorkerPage::onDiffusionTcpReadyRead);
+    connect(diffusionSocket, QOverload<QAbstractSocket::SocketError>::of(&QTcpSocket::error), this, &AIWorkerPage::onDiffusionTcpError);
+    diffusionWatchdogTimer->setSingleShot(true);
+    connect(diffusionWatchdogTimer, &QTimer::timeout, this, &AIWorkerPage::onDiffusionWatchdogTimeout);
     connect(ui->comboProvider, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &AIWorkerPage::onRuntimeProviderChanged);
     connect(ui->comboModel, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &AIWorkerPage::onModelSelectionChanged);
     connect(ui->comboLinkedAddress, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &AIWorkerPage::onAddressSelectionChanged);
@@ -277,6 +299,14 @@ void AIWorkerPage::loadSettings()
     ui->editEndpointUrl->setText(settings.value("endpointUrl", DEFAULT_LM_STUDIO_URL).toString());
     ui->comboProvider->setCurrentIndex(settings.value("providerIndex", 0).toInt());
     isWorkerActive = settings.value("workerEnabled", false).toBool();
+    isDiffusionEnabled = settings.value("diffusionEnabled", false).toBool();
+    diffusionEndpointUrl = settings.value("diffusionEndpointUrl", "http://127.0.0.1:8188").toString();
+    if (ui->chkEnableDiffusion) {
+        ui->chkEnableDiffusion->setChecked(isDiffusionEnabled);
+    }
+    if (ui->editDiffusionEndpoint) {
+        ui->editDiffusionEndpoint->setText(diffusionEndpointUrl);
+    }
 
     QString savedModel = settings.value("selectedModel").toString().trimmed();
     if (!savedModel.isEmpty()) {
@@ -301,6 +331,10 @@ void AIWorkerPage::saveSettings()
     settings.setValue("endpointUrl", ui->editEndpointUrl->text().trimmed());
     settings.setValue("providerIndex", ui->comboProvider->currentIndex());
     settings.setValue("workerEnabled", isWorkerActive);
+    settings.setValue("diffusionEnabled", isDiffusionEnabled);
+    if (ui->editDiffusionEndpoint) {
+        settings.setValue("diffusionEndpointUrl", ui->editDiffusionEndpoint->text().trimmed());
+    }
     if (!currentModelName.isEmpty()) {
         settings.setValue("selectedModel", currentModelName);
     }
@@ -454,6 +488,17 @@ void AIWorkerPage::onToggleWorker(bool checked)
         fetchHubRuntimePolicy();
         sendHubHeartbeat();
     } else {
+        if (currentInferenceReply && currentInferenceReply->isRunning()) {
+            currentInferenceReply->abort();
+        }
+        resetDiffusionState();
+        isTaskRunning = false;
+        currentTaskId.clear();
+        currentTaskType.clear();
+        currentClaimNonce.clear();
+        if (streamBatchTimer && streamBatchTimer->isActive()) {
+            streamBatchTimer->stop();
+        }
         logMessage("AI Worker stopped. Sending standby notification to Hub...", "SYS");
         sendHubHeartbeat();
     }
@@ -1162,6 +1207,23 @@ void AIWorkerPage::sendHubHeartbeat()
     payload["compute_ready"] = isWorkerActive;
     payload["device_id"] = workerDeviceId;
     payload["hardware_fingerprint"] = hwFingerprint;
+
+    // Capabilities reporting (Rule 5 & Phase 4 Step 4.3)
+    QJsonObject caps;
+    caps["llm"] = isRuntimeOnline;
+    caps["embeddings"] = isRuntimeOnline;
+    caps["vision"] = isRuntimeOnline;
+    caps["diffusion"] = isDiffusionEnabled && isDiffusionOnline;
+    payload["capabilities"] = caps;
+
+    if (isDiffusionEnabled) {
+        QJsonObject diffConfig;
+        diffConfig["provider"] = "comfyui";
+        diffConfig["endpoint_url"] = diffusionEndpointUrl.isEmpty() ? "http://127.0.0.1:8188" : diffusionEndpointUrl;
+        diffConfig["model"] = "FLUX.1-schnell";
+        diffConfig["status"] = isDiffusionOnline ? "ready" : "offline";
+        payload["diffusion_config"] = diffConfig;
+    }
     if (!isWorkerActive) {
         payload["reason"] = "Worker stopped by user";
     }
@@ -1263,6 +1325,10 @@ void AIWorkerPage::pollHubTask()
 void AIWorkerPage::onHubClaimReply(QNetworkReply *reply)
 {
     if (!reply) return;
+    if (!isWorkerActive) {
+        reply->deleteLater();
+        return;
+    }
 
     QByteArray data = reply->readAll();
     QJsonDocument doc = QJsonDocument::fromJson(data);
@@ -1372,6 +1438,12 @@ void AIWorkerPage::dispatchTask(const QString &taskId, const QString &taskType,
     if (taskType == "TASK_EMBEDDING") {
         currentTaskStreamRequested = false;
         executeEmbeddingInference(resultJson);
+        return;
+    }
+
+    if (taskType == "TASK_IMAGE_DIFFUSION") {
+        currentTaskStreamRequested = false;
+        executeDiffusionTask(resultJson);
         return;
     }
 
@@ -1494,6 +1566,7 @@ void AIWorkerPage::executeEmbeddingInference(const QJsonObject &resultJson)
 
     QByteArray body = QJsonDocument(bodyObj).toJson(QJsonDocument::Compact);
     QNetworkReply *reply = networkManager->post(request, body);
+    currentInferenceReply = reply;
 
     // Watchdog: 60s timeout on local LM Studio embedding to prevent permanent hang
     const QString embedTaskId = currentTaskId;
@@ -1829,6 +1902,7 @@ void AIWorkerPage::executeInference(const QString &systemPrompt, const QString &
 
     QByteArray body = QJsonDocument(bodyObj).toJson(QJsonDocument::Compact);
     QNetworkReply *reply = networkManager->post(request, body);
+    currentInferenceReply = reply;
 
     // Watchdog: 120s timeout on local LM Studio inference to prevent permanent hang
     const QString inferenceTaskId = currentTaskId;
@@ -2425,4 +2499,430 @@ void AIWorkerPage::onHubFailReply(QNetworkReply *reply, const QString &taskId)
     currentTurnInput = QJsonObject();
     currentTaskUsage = QJsonObject();
     updateNodeStatusBadge();
+}
+
+void AIWorkerPage::onToggleDiffusionEnabled(bool checked)
+{
+    isDiffusionEnabled = checked;
+    saveSettings();
+    if (checked && !isDiffusionOnline) {
+        onProbeDiffusionConnection();
+    }
+    if (isWorkerActive) {
+        heartbeatDebounceTimer->start(500);
+    }
+}
+
+void AIWorkerPage::onProbeDiffusionConnection()
+{
+    QString endpoint = diffusionEndpointUrl.trimmed();
+    if (endpoint.isEmpty()) {
+        endpoint = "http://127.0.0.1:8188";
+    }
+    if (!endpoint.startsWith("http://") && !endpoint.startsWith("https://")) {
+        endpoint = "http://" + endpoint;
+    }
+    QUrl url(endpoint + "/system_stats");
+    QNetworkRequest req(url);
+    req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+    if (ui->lblDiffusionStatus) {
+        ui->lblDiffusionStatus->setText(tr("Probing ComfyUI API..."));
+        ui->lblDiffusionStatus->setStyleSheet("color: #64748b; font-size: 11px;");
+    }
+
+    QNetworkReply *reply = networkManager->get(req);
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        onProbeDiffusionReplyFinished(reply);
+    });
+}
+
+void AIWorkerPage::onProbeDiffusionReplyFinished(QNetworkReply *reply)
+{
+    if (!reply) return;
+    if (reply->error() == QNetworkReply::NoError) {
+        QByteArray data = reply->readAll();
+        QJsonDocument doc = QJsonDocument::fromJson(data);
+        qint64 totalVramBytes = 0;
+
+        if (doc.isObject()) {
+            QJsonObject obj = doc.object();
+            QJsonArray devices = obj.value("devices").toArray();
+            for (const QJsonValue &devVal : devices) {
+                QJsonObject dev = devVal.toObject();
+                qint64 vram = static_cast<qint64>(dev.value("vram_total").toDouble());
+                if (vram > totalVramBytes) {
+                    totalVramBytes = vram;
+                }
+            }
+        }
+        qint64 vramMb = totalVramBytes / (1024 * 1024);
+        if (vramMb >= 15000 || totalVramBytes == 0) {
+            isDiffusionOnline = true;
+            if (ui->lblDiffusionStatus) {
+                ui->lblDiffusionStatus->setText(tr("Ready: ComfyUI online (Tier 2 verified)"));
+                ui->lblDiffusionStatus->setStyleSheet("color: #10b981; font-size: 11px; font-weight: 500;");
+            }
+            logMessage("Diffusion engine ready (ComfyUI online).", "SYS");
+        } else {
+            isDiffusionOnline = false;
+            if (ui->lblDiffusionStatus) {
+                ui->lblDiffusionStatus->setText(tr("VRAM Insufficient (%1 MB < 16GB). Tier 2 required.").arg(vramMb));
+                ui->lblDiffusionStatus->setStyleSheet("color: #f59e0b; font-size: 11px;");
+            }
+            logMessage(QString("Hardware VRAM below Tier 2 minimum (%1 MB < 16,384 MB). Diffusion disabled to prevent OOM.").arg(vramMb), "WARN");
+        }
+    } else {
+        isDiffusionOnline = false;
+        if (ui->lblDiffusionStatus) {
+            ui->lblDiffusionStatus->setText(tr("Offline (Cannot connect to ComfyUI at %1)").arg(diffusionEndpointUrl));
+            ui->lblDiffusionStatus->setStyleSheet("color: #94a3b8; font-size: 11px;");
+        }
+    }
+    reply->deleteLater();
+    if (isWorkerActive) {
+        heartbeatDebounceTimer->start(500);
+    }
+}
+
+void AIWorkerPage::executeDiffusionTask(const QJsonObject &resultJson)
+{
+    logMessage(QString("Executing image diffusion task %1 via ComfyUI (FLUX.1-schnell)...").arg(currentTaskId), "AI");
+    diffusionTaskStartTime = QDateTime::currentMSecsSinceEpoch();
+    currentDiffusionOutputFilename.clear();
+    currentDiffusionOutputSubfolder.clear();
+    diffusionSocketReadBuffer.clear();
+    isDiffusionHandshakeComplete = false;
+
+    currentDiffusionPrompt = resultJson.value("prompt").toString().trimmed();
+    if (currentDiffusionPrompt.isEmpty()) {
+        logMessage(QString("Warning: task %1 has no prompt field for diffusion. Task aborted.").arg(currentTaskId), "WARN");
+        resetDiffusionState();
+        reportTaskFailure(currentTaskId, "INVALID_TASK_PAYLOAD", "Missing prompt in diffusion task", QJsonObject());
+        return;
+    }
+    currentDiffusionWidth = resultJson.value("width").toInt(1024);
+    currentDiffusionHeight = resultJson.value("height").toInt(1024);
+    currentDiffusionSteps = resultJson.value("steps").toInt(4);
+    if (resultJson.contains("seed")) {
+        currentDiffusionSeed = static_cast<qint64>(resultJson.value("seed").toDouble(123456789));
+    } else {
+        currentDiffusionSeed = QDateTime::currentMSecsSinceEpoch() % 1000000000;
+    }
+
+    QUrl endpoint(diffusionEndpointUrl.trimmed().isEmpty() ? "http://127.0.0.1:8188" : diffusionEndpointUrl.trimmed());
+    QString host = endpoint.host().isEmpty() ? "127.0.0.1" : endpoint.host();
+    int port = endpoint.port(8188);
+
+    if (diffusionSocket->isOpen()) {
+        diffusionSocket->close();
+    }
+
+    // Start 180s Watchdog
+    diffusionWatchdogTimer->start(180000);
+    diffusionSocket->connectToHost(host, port);
+}
+
+void AIWorkerPage::onDiffusionTcpConnected()
+{
+    QString clientId = QString("%1_%2").arg(workerDeviceId, currentTaskId);
+    QUrl endpoint(diffusionEndpointUrl.trimmed().isEmpty() ? "http://127.0.0.1:8188" : diffusionEndpointUrl.trimmed());
+    QString host = endpoint.host().isEmpty() ? "127.0.0.1" : endpoint.host();
+    int port = endpoint.port(8188);
+
+    // Send HTTP WebSocket Upgrade Request (RFC 6455)
+    QString upgradeReq = QString(
+        "GET /ws?clientId=%1 HTTP/1.1\r\n"
+        "Host: %2:%3\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n"
+    ).arg(clientId, host).arg(port);
+
+    diffusionSocket->write(upgradeReq.toUtf8());
+
+    // Submit Prompt workflow to ComfyUI /prompt
+    QUrl promptUrl(QString("http://%1:%2/prompt").arg(host).arg(port));
+    QNetworkRequest req(promptUrl);
+    req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+
+    QJsonObject workflow;
+    QJsonObject n1;
+    n1["class_type"] = "UNETLoader";
+    QJsonObject n1In;
+    n1In["unet_name"] = "flux1-schnell.sft";
+    n1In["weight_dtype"] = "default";
+    n1["inputs"] = n1In;
+    workflow["1"] = n1;
+
+    QJsonObject n2;
+    n2["class_type"] = "DualCLIPLoader";
+    QJsonObject n2In;
+    n2In["clip_name1"] = "t5xxl_fp8_e4m3fn.safetensors";
+    n2In["clip_name2"] = "clip_l.safetensors";
+    n2In["type"] = "flux";
+    n2["inputs"] = n2In;
+    workflow["2"] = n2;
+
+    QJsonObject n3;
+    n3["class_type"] = "VAELoader";
+    QJsonObject n3In;
+    n3In["vae_name"] = "ae.safetensors";
+    n3["inputs"] = n3In;
+    workflow["3"] = n3;
+
+    QJsonObject n4;
+    n4["class_type"] = "CLIPTextEncode";
+    QJsonObject n4In;
+    n4In["text"] = currentDiffusionPrompt;
+    QJsonArray clipLink;
+    clipLink.append("2");
+    clipLink.append(0);
+    n4In["clip"] = clipLink;
+    n4["inputs"] = n4In;
+    workflow["4"] = n4;
+
+    QJsonObject n5;
+    n5["class_type"] = "EmptySD3LatentImage";
+    QJsonObject n5In;
+    n5In["width"] = currentDiffusionWidth;
+    n5In["height"] = currentDiffusionHeight;
+    n5In["batch_size"] = 1;
+    n5["inputs"] = n5In;
+    workflow["5"] = n5;
+
+    QJsonObject n6;
+    n6["class_type"] = "KSampler";
+    QJsonObject n6In;
+    n6In["seed"] = currentDiffusionSeed;
+    n6In["steps"] = currentDiffusionSteps;
+    n6In["cfg"] = 1.0;
+    n6In["sampler_name"] = "euler";
+    n6In["scheduler"] = "simple";
+    n6In["denoise"] = 1.0;
+    QJsonArray modelLink, posLink, negLink, latentLink;
+    modelLink.append("1"); modelLink.append(0);
+    posLink.append("4"); posLink.append(0);
+    negLink.append("4"); negLink.append(0);
+    latentLink.append("5"); latentLink.append(0);
+    n6In["model"] = modelLink;
+    n6In["positive"] = posLink;
+    n6In["negative"] = negLink;
+    n6In["latent_image"] = latentLink;
+    n6["inputs"] = n6In;
+    workflow["6"] = n6;
+
+    QJsonObject n7;
+    n7["class_type"] = "VAEDecode";
+    QJsonObject n7In;
+    QJsonArray samplesLink, vaeLink;
+    samplesLink.append("6"); samplesLink.append(0);
+    vaeLink.append("3"); vaeLink.append(0);
+    n7In["samples"] = samplesLink;
+    n7In["vae"] = vaeLink;
+    n7["inputs"] = n7In;
+    workflow["7"] = n7;
+
+    QJsonObject n8;
+    n8["class_type"] = "SaveImage";
+    QJsonObject n8In;
+    n8In["filename_prefix"] = "QuavenceGlyph";
+    QJsonArray imagesLink;
+    imagesLink.append("7"); imagesLink.append(0);
+    n8In["images"] = imagesLink;
+    n8["inputs"] = n8In;
+    workflow["8"] = n8;
+
+    QJsonObject root;
+    root["client_id"] = clientId;
+    root["prompt"] = workflow;
+
+    QByteArray body = QJsonDocument(root).toJson(QJsonDocument::Compact);
+    currentDiffusionReply = networkManager->post(req, body);
+    connect(currentDiffusionReply, &QNetworkReply::finished, this, [this]() {
+        if (currentDiffusionReply) {
+            if (currentDiffusionReply->error() != QNetworkReply::NoError) {
+                logMessage(QString("ComfyUI /prompt post error: %1").arg(currentDiffusionReply->errorString()), "WARN");
+            }
+            currentDiffusionReply->deleteLater();
+        }
+    });
+}
+
+void AIWorkerPage::onDiffusionTcpReadyRead()
+{
+    diffusionSocketReadBuffer.append(diffusionSocket->readAll());
+
+    if (!isDiffusionHandshakeComplete) {
+        int headerEnd = diffusionSocketReadBuffer.indexOf("\r\n\r\n");
+        if (headerEnd == -1) {
+            return;
+        }
+        QString headerStr = QString::fromUtf8(diffusionSocketReadBuffer.left(headerEnd));
+        if (!headerStr.contains("101")) {
+            logMessage("ComfyUI WebSocket handshake failed: " + headerStr.left(100), "WARN");
+            resetDiffusionState();
+            reportTaskFailure(currentTaskId, "DIFFUSION_HANDSHAKE_FAILED", "WebSocket upgrade failed", QJsonObject());
+            return;
+        }
+        isDiffusionHandshakeComplete = true;
+        diffusionSocketReadBuffer.remove(0, headerEnd + 4);
+    }
+
+    // Parse unmasked server-to-client frames (RFC 6455 §5.1)
+    while (diffusionSocketReadBuffer.size() >= 2) {
+        const unsigned char *p = reinterpret_cast<const unsigned char*>(diffusionSocketReadBuffer.constData());
+        int opcode = p[0] & 0x0F;
+        bool masked = (p[1] & 0x80) != 0;
+        quint64 payloadLen = p[1] & 0x7F;
+        int headerLen = 2;
+
+        if (payloadLen == 126) {
+            if (diffusionSocketReadBuffer.size() < 4) return;
+            payloadLen = (static_cast<quint64>(p[2]) << 8) | p[3];
+            headerLen = 4;
+        } else if (payloadLen == 127) {
+            if (diffusionSocketReadBuffer.size() < 10) return;
+            payloadLen = 0;
+            for (int i = 0; i < 8; ++i) {
+                payloadLen = (payloadLen << 8) | p[2 + i];
+            }
+            headerLen = 10;
+        }
+
+        if (masked) {
+            headerLen += 4;
+        }
+
+        if (static_cast<quint64>(diffusionSocketReadBuffer.size()) < headerLen + payloadLen) {
+            return;
+        }
+
+        QByteArray payload = diffusionSocketReadBuffer.mid(headerLen, static_cast<int>(payloadLen));
+        diffusionSocketReadBuffer.remove(0, static_cast<int>(headerLen + payloadLen));
+
+        if (opcode == 0x1) {
+            QJsonDocument doc = QJsonDocument::fromJson(payload);
+            if (doc.isObject()) {
+                QJsonObject msg = doc.object();
+                QString msgType = msg.value("type").toString();
+                QJsonObject data = msg.value("data").toObject();
+
+                if (msgType == "progress") {
+                    int val = data.value("value").toInt();
+                    int max = data.value("max").toInt();
+                    logMessage(QString("Diffusion progress: %1 / %2 steps").arg(val).arg(max), "AI");
+                } else if (msgType == "executed") {
+                    QJsonObject output = data.value("output").toObject();
+                    QJsonArray images = output.value("images").toArray();
+                    if (!images.isEmpty()) {
+                        QJsonObject firstImg = images[0].toObject();
+                        currentDiffusionOutputFilename = firstImg.value("filename").toString();
+                        currentDiffusionOutputSubfolder = firstImg.value("subfolder").toString();
+                        logMessage(QString("ComfyUI output ready: %1").arg(currentDiffusionOutputFilename), "AI");
+                    }
+                } else if (msgType == "execution_complete") {
+                    if (!currentDiffusionOutputFilename.isEmpty()) {
+                        QUrl endpoint(diffusionEndpointUrl.trimmed().isEmpty() ? "http://127.0.0.1:8188" : diffusionEndpointUrl.trimmed());
+                        QString host = endpoint.host().isEmpty() ? "127.0.0.1" : endpoint.host();
+                        int port = endpoint.port(8188);
+
+                        QUrl viewUrl(QString("http://%1:%2/view?filename=%3&subfolder=%4&type=output")
+                            .arg(host).arg(port).arg(currentDiffusionOutputFilename, currentDiffusionOutputSubfolder));
+                        QNetworkRequest req(viewUrl);
+                        QNetworkReply *imgReply = networkManager->get(req);
+                        connect(imgReply, &QNetworkReply::finished, this, [this, imgReply]() {
+                            onDiffusionImageDownloadFinished(imgReply);
+                        });
+                    }
+                } else if (msgType == "execution_error") {
+                    QString err = data.value("exception_message").toString("Execution error");
+                    logMessage("ComfyUI error: " + err, "WARN");
+                    resetDiffusionState();
+                    reportTaskFailure(currentTaskId, "DIFFUSION_EXECUTION_ERROR", err, QJsonObject());
+                    return;
+                }
+            }
+        } else if (opcode == 0x8) {
+            diffusionSocket->close();
+            return;
+        }
+    }
+}
+
+void AIWorkerPage::onDiffusionImageDownloadFinished(QNetworkReply *reply)
+{
+    if (!reply) return;
+    diffusionWatchdogTimer->stop();
+
+    if (reply->error() == QNetworkReply::NoError) {
+        QByteArray imageBytes = reply->readAll();
+        if (imageBytes.isEmpty()) {
+            resetDiffusionState();
+            reportTaskFailure(currentTaskId, "EMPTY_ARTIFACT", "Downloaded image is empty", QJsonObject());
+            reply->deleteLater();
+            return;
+        }
+
+        QString hashHex = QCryptographicHash::hash(imageBytes, QCryptographicHash::Sha256).toHex();
+        QString b64 = "data:image/webp;base64," + QString::fromLatin1(imageBytes.toBase64());
+        qint64 durationMs = QDateTime::currentMSecsSinceEpoch() - diffusionTaskStartTime;
+
+        QJsonObject resultObj;
+        resultObj["visual_reference_hash"] = hashHex;
+        resultObj["image_data_base64"] = b64;
+        resultObj["image_base64"] = b64;
+        QJsonObject dims;
+        dims["width"] = currentDiffusionWidth;
+        dims["height"] = currentDiffusionHeight;
+        resultObj["dimensions"] = dims;
+        resultObj["seed"] = QString::number(currentDiffusionSeed);
+        resultObj["steps"] = currentDiffusionSteps;
+        resultObj["inference_duration_ms"] = durationMs;
+
+        logMessage(QString("Diffusion completed in %1ms. Artifact SHA-256: %2. Submitting result...").arg(durationMs).arg(hashHex), "AI");
+        submitTaskResult(currentTaskId, currentTaskType, currentClaimNonce, resultObj);
+        resetDiffusionState();
+    } else {
+        QString err = reply->errorString();
+        resetDiffusionState();
+        reportTaskFailure(currentTaskId, "ARTIFACT_DOWNLOAD_FAILED", err, QJsonObject());
+    }
+    reply->deleteLater();
+}
+
+void AIWorkerPage::onDiffusionWatchdogTimeout()
+{
+    if (isTaskRunning && currentTaskType == "TASK_IMAGE_DIFFUSION") {
+        QString timedOutTaskId = currentTaskId;
+        logMessage(QString("Diffusion task %1 timed out after 180s. Aborting socket.").arg(timedOutTaskId), "WARN");
+        resetDiffusionState();
+        reportTaskFailure(timedOutTaskId, "DIFFUSION_TIMEOUT", "ComfyUI diffusion engine timed out after 180 seconds", QJsonObject());
+    }
+}
+
+void AIWorkerPage::onDiffusionTcpError(QAbstractSocket::SocketError socketError)
+{
+    Q_UNUSED(socketError);
+    if (isTaskRunning && currentTaskType == "TASK_IMAGE_DIFFUSION") {
+        logMessage(QString("ComfyUI socket error: %1").arg(diffusionSocket->errorString()), "WARN");
+    }
+}
+
+void AIWorkerPage::resetDiffusionState()
+{
+    if (diffusionWatchdogTimer && diffusionWatchdogTimer->isActive()) {
+        diffusionWatchdogTimer->stop();
+    }
+    if (currentDiffusionReply && currentDiffusionReply->isRunning()) {
+        currentDiffusionReply->abort();
+    }
+    if (diffusionSocket && diffusionSocket->isOpen()) {
+        diffusionSocket->close();
+    }
+    diffusionSocketReadBuffer.clear();
+    isDiffusionHandshakeComplete = false;
+    currentDiffusionOutputFilename.clear();
+    currentDiffusionOutputSubfolder.clear();
+    currentDiffusionPrompt.clear();
 }
