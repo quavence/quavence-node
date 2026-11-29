@@ -303,7 +303,7 @@
                <enum>QLineEdit::Password</enum>
               </property>
               <property name="placeholderText">
-               <string>Optional Hub Token (AI_NODE_TOKEN)</string>
+               <string>Paste token from quavence.com/worker</string>
               </property>
              </widget>
             </item>
@@ -360,6 +360,64 @@
           </property>
           <property name="text">
            <string>Click "Test Connection &amp;&amp; Validate Policy" to check local runtime.</string>
+          </property>
+          <property name="wordWrap">
+           <bool>true</bool>
+          </property>
+         </widget>
+        </item>
+        <item>
+         <widget class="Line" name="lineDiffusionSeparator">
+          <property name="orientation">
+           <enum>Qt::Horizontal</enum>
+          </property>
+         </widget>
+        </item>
+        <item>
+         <widget class="QCheckBox" name="chkEnableDiffusion">
+          <property name="text">
+           <string>Enable Tier 2 Image Diffusion (FLUX.1-schnell)</string>
+          </property>
+         </widget>
+        </item>
+        <item>
+         <layout class="QHBoxLayout" name="diffusionEndpointLayout">
+          <property name="spacing">
+           <number>6</number>
+          </property>
+          <item>
+           <widget class="QLabel" name="lblDiffusionEndpointTitle">
+            <property name="text">
+             <string>ComfyUI Endpoint:</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QLineEdit" name="editDiffusionEndpoint">
+            <property name="text">
+             <string>http://127.0.0.1:8188</string>
+            </property>
+            <property name="placeholderText">
+             <string>http://127.0.0.1:8188</string>
+            </property>
+           </widget>
+          </item>
+         </layout>
+        </item>
+        <item>
+         <widget class="QPushButton" name="btnProbeDiffusion">
+          <property name="text">
+           <string>Probe Diffusion Engine</string>
+          </property>
+         </widget>
+        </item>
+        <item>
+         <widget class="QLabel" name="lblDiffusionStatus">
+          <property name="styleSheet">
+           <string notr="true">color: #64748b; font-size: 11px;</string>
+          </property>
+          <property name="text">
+           <string>Diffusion: Standby</string>
           </property>
           <property name="wordWrap">
            <bool>true</bool>

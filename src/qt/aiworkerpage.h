@@ -8,6 +8,9 @@
 #include <QWidget>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
+#include <QPointer>
+#include <QTcpSocket>
+#include <QAbstractSocket>
 #include <QTimer>
 #include <QStringList>
 #include <QJsonObject>
@@ -73,6 +76,14 @@ private Q_SLOTS:
     void onInferenceReadyRead(QNetworkReply *reply);
     void onHubSubmitReply(QNetworkReply *reply);
     void onHubFailReply(QNetworkReply *reply, const QString &taskId);
+    void onProbeDiffusionConnection();
+    void onProbeDiffusionReplyFinished(QNetworkReply *reply);
+    void onDiffusionTcpConnected();
+    void onDiffusionTcpReadyRead();
+    void onDiffusionTcpError(QAbstractSocket::SocketError socketError);
+    void onDiffusionWatchdogTimeout();
+    void onDiffusionImageDownloadFinished(QNetworkReply *reply);
+    void onToggleDiffusionEnabled(bool checked);
 
     void onHeartbeatTimer();
     void onClaimPollTimer();
@@ -115,6 +126,7 @@ private:
     QMap<QString, int> modelContextLengths;
 
     // Current in-flight task state
+    QPointer<QNetworkReply> currentInferenceReply;
     QString currentTaskId;
     QString currentTaskType;
     QString currentClaimNonce;
@@ -134,6 +146,26 @@ private:
     QJsonArray accumulatedToolCalls;
     QList<QJsonObject> pendingStreamToolCallsFrames;
     QJsonObject currentTaskUsage;
+
+    // Tier 2 Diffusion Engine (FLUX.1-schnell via ComfyUI)
+    bool isDiffusionEnabled;
+    bool isDiffusionOnline;
+    QString diffusionEndpointUrl;
+    QPointer<QNetworkReply> currentDiffusionReply;
+    QTcpSocket *diffusionSocket;
+    QByteArray diffusionSocketReadBuffer;
+    bool isDiffusionHandshakeComplete;
+    QTimer *diffusionWatchdogTimer;
+    QString currentDiffusionOutputFilename;
+    QString currentDiffusionOutputSubfolder;
+    qint64 diffusionTaskStartTime;
+    int currentDiffusionWidth;
+    int currentDiffusionHeight;
+    qint64 currentDiffusionSeed;
+    int currentDiffusionSteps;
+
+    void executeDiffusionTask(const QJsonObject &resultJson);
+    void resetDiffusionState();
 
     void logMessage(const QString &msg, const QString &level = "INFO");
     void updateBoostUI();
