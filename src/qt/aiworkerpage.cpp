@@ -1041,7 +1041,7 @@ void AIWorkerPage::onInferenceReply(QNetworkReply *reply)
 
 QJsonObject AIWorkerPage::parseTaskJsonOutput(const QString &rawText, const QString &taskType)
 {
-    Q_UNUSED(taskType);  // taskType больше не нужен — нет task-specific логики
+    Q_UNUSED(taskType);  // taskType is no longer needed - no task-specific logic
 
     QString cleaned = rawText.trimmed();
     if (cleaned.startsWith("```json")) cleaned = cleaned.mid(7);
