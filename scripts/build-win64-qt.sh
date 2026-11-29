@@ -3,14 +3,17 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LOG="${LOG:-$ROOT/build-win64-qt.log}"
 exec > >(tee -a "$LOG") 2>&1
-echo "=== build-win64-qt started $(date -Is) ==="
+echo "=== build-win64-qt standard (+Tor, No AI) started $(date -Is) ==="
 export PATH="$(echo "$PATH" | sed -e 's/:\/mnt.*//g')"
 BUILD="$ROOT/build-win64"
+mkdir -p "$BUILD"
 cd "$BUILD"
 
 CONFIG_SITE="$ROOT/depends/x86_64-w64-mingw32/share/config.site" \
   CC_FOR_BUILD=gcc CXX_FOR_BUILD=g++ \
   "$ROOT/configure" --prefix=/ --disable-bench --disable-tests --enable-wallet --with-gui=qt5
+
+touch "$BUILD/config.status" "$BUILD/Makefile"
 
 secp="$BUILD/src/secp256k1"
 if [[ -d "$secp" ]]; then
