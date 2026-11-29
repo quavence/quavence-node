@@ -1579,7 +1579,8 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
         // Check against previous transactions
         // This is done last to help prevent CPU exhaustion denial-of-service attacks.
         PrecomputedTransactionData txdata(tx);
-        if (!CheckInputs(tx, state, view, true, STANDARD_SCRIPT_VERIFY_FLAGS, true, txdata))
+        int64_t nMempoolBlockTime = chainActive.Tip() ? std::max<int64_t>(chainActive.Tip()->GetBlockTime() + 1, GetAdjustedTime()) : GetAdjustedTime();
+        if (!CheckInputs(tx, state, view, true, STANDARD_SCRIPT_VERIFY_FLAGS, true, txdata, NULL, nMempoolBlockTime))
             return false; // state filled in by CheckInputs
 
         // Check again against just the consensus-critical mandatory script
@@ -1591,7 +1592,7 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
         // There is a similar check in CreateNewBlock() to prevent creating
         // invalid blocks, however allowing such transactions into the mempool
         // can be exploited as a DoS attack.
-        if (!CheckInputs(tx, state, view, true, MANDATORY_SCRIPT_VERIFY_FLAGS, true, txdata))
+        if (!CheckInputs(tx, state, view, true, MANDATORY_SCRIPT_VERIFY_FLAGS, true, txdata, NULL, nMempoolBlockTime))
         {
             return error("%s: BUG! PLEASE REPORT THIS! ConnectInputs failed against MANDATORY but not STANDARD flags %s, %s",
                 __func__, hash.ToString(), FormatStateMessage(state));
@@ -2029,7 +2030,7 @@ int GetSpendHeight(const CCoinsViewCache& inputs)
 
 namespace Consensus {
 struct Params;
-bool CheckTxInputs(const CTransaction& tx, CValidationState& state, const CCoinsViewCache& inputs, int nSpendHeight, const Consensus::Params& params)
+bool CheckTxInputs(const CTransaction& tx, CValidationState& state, const CCoinsViewCache& inputs, int nSpendHeight, const Consensus::Params& params, int64_t nBlockTime)
 {
     // This doesn't trigger the DoS code on purpose; if it did, it would make it easier
     // for an attacker to attempt to split the network.
@@ -2039,7 +2040,7 @@ bool CheckTxInputs(const CTransaction& tx, CValidationState& state, const CCoins
     // Blackcoin: in v2 transactions use GetAdjustedTime() as TxTime
     int64_t nTimeTx = tx.nTime;
     if (!nTimeTx && tx.nVersion >= CTransaction::MAX_STANDARD_VERSION)
-        nTimeTx = GetAdjustedTime();
+        nTimeTx = (nBlockTime != 0) ? nBlockTime : GetAdjustedTime();
 
     CAmount nValueIn = 0;
     CAmount nFees = 0;
@@ -2063,9 +2064,12 @@ bool CheckTxInputs(const CTransaction& tx, CValidationState& state, const CCoins
                         REJECT_INVALID, "bad-txns-time-earlier-than-input");
 
         // Check for negative or overflow input values
-        nValueIn += coins->vout[prevout.n].nValue;
-        if (!MoneyRange(coins->vout[prevout.n].nValue) || !MoneyRange(nValueIn))
+        const CAmount nValueInPrev = coins->vout[prevout.n].nValue;
+        if (!MoneyRange(nValueInPrev))
             return state.DoS(100, false, REJECT_INVALID, "bad-txns-inputvalues-outofrange");
+        if (nValueInPrev > MAX_MONEY - nValueIn)
+            return state.DoS(100, false, REJECT_INVALID, "bad-txns-inputvalues-outofrange");
+        nValueIn += nValueInPrev;
 
     }
 
@@ -2095,11 +2099,11 @@ bool CheckTxInputs(const CTransaction& tx, CValidationState& state, const CCoins
 }
 }// namespace Consensus
 
-bool CheckInputs(const CTransaction& tx, CValidationState &state, const CCoinsViewCache &inputs, bool fScriptChecks, unsigned int flags, bool cacheStore, PrecomputedTransactionData& txdata, std::vector<CScriptCheck> *pvChecks)
+bool CheckInputs(const CTransaction& tx, CValidationState &state, const CCoinsViewCache &inputs, bool fScriptChecks, unsigned int flags, bool cacheStore, PrecomputedTransactionData& txdata, std::vector<CScriptCheck> *pvChecks, int64_t nBlockTime)
 {
     if (!tx.IsCoinBase())
     {
-        if (!Consensus::CheckTxInputs(tx, state, inputs, GetSpendHeight(inputs), Params().GetConsensus()))
+        if (!Consensus::CheckTxInputs(tx, state, inputs, GetSpendHeight(inputs), Params().GetConsensus(), nBlockTime))
             return false;
 
         if (pvChecks)
@@ -2554,6 +2558,8 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
     std::vector<std::pair<uint256, CDiskTxPos> > vPos;
     vPos.reserve(block.vtx.size());
     blockundo.vtxundo.reserve(block.vtx.size() - 1);
+    arith_uint256 total_block_in = 0;
+    arith_uint256 total_block_out = 0;
     std::vector<PrecomputedTransactionData> txdata;
     txdata.reserve(block.vtx.size()); // Required so that pointers to individual PrecomputedTransactionData don't get invalidated
     for (unsigned int i = 0; i < block.vtx.size(); i++)
@@ -2611,10 +2617,15 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
 
             std::vector<CScriptCheck> vChecks;
             bool fCacheResults = fJustCheck; /* Don't cache results if we're actually connecting blocks (still consult the cache, though) */
-            if (!CheckInputs(tx, state, view, fScriptChecks, flags, fCacheResults, txdata[i], nScriptCheckThreads ? &vChecks : NULL))
+            if (!CheckInputs(tx, state, view, fScriptChecks, flags, fCacheResults, txdata[i], nScriptCheckThreads ? &vChecks : NULL, pindex->GetBlockTime()))
                 return error("ConnectBlock(): CheckInputs on %s failed with %s",
                     tx.GetHash().ToString(), FormatStateMessage(state));
             control.Add(vChecks);
+        }
+
+        total_block_out += arith_uint256(static_cast<uint64_t>(tx.GetValueOut()));
+        if (!tx.IsCoinBase()) {
+            total_block_in += arith_uint256(static_cast<uint64_t>(view.GetValueIn(tx)));
         }
 
         CTxUndo undoDummy;
@@ -2646,6 +2657,10 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
                                        nActualStakeReward, blockReward),
                                        REJECT_INVALID, "bad-cs-amount");
     }
+
+    CAmount nSubsidy = block.IsProofOfStake() ? GetProofOfStakeSubsidy(pindex->nHeight) : GetProofOfWorkSubsidy();
+    if (total_block_out > total_block_in + arith_uint256(static_cast<uint64_t>(nSubsidy)))
+        return state.DoS(100, error("ConnectBlock(): total block output exceeds inputs plus subsidy"), REJECT_INVALID, "bad-blk-inflation");
 
     // Set proof-of-stake hash modifier
     pindex->nStakeModifier = ComputeStakeModifier(pindex->pprev, block.IsProofOfStake() ? block.vtx[1].vin[0].prevout.hash : block.GetHash());
@@ -3632,11 +3647,11 @@ bool CheckBlock(const CBlock& block, CValidationState& state, const Consensus::P
         // Second transaction must be coinstake, the rest must not be
         if (block.vtx.size() < 2 || !block.vtx[1].IsCoinStake())
             return state.DoS(100, false, REJECT_INVALID, "bad-cs-missing", false, "second tx is not coinstake");
-
-        for (unsigned int i = 2; i < block.vtx.size(); i++)
-            if (block.vtx[i].IsCoinStake())
-            return state.DoS(100, false, REJECT_INVALID, "bad-cs-multiple", false, "more than one coinstake");
     }
+
+    for (unsigned int i = 2; i < block.vtx.size(); i++)
+        if (block.vtx[i].IsCoinStake())
+            return state.DoS(100, false, REJECT_INVALID, "bad-cs-multiple", false, "more than one coinstake");
 
     // Check proof-of-stake block signature
     if (fCheckSig && !CheckBlockSignature(block))
@@ -3661,7 +3676,7 @@ bool CheckBlock(const CBlock& block, CValidationState& state, const Consensus::P
     if (nSigOps > MAX_BLOCK_SIGOPS)
         return state.DoS(100, false, REJECT_INVALID, "bad-blk-sigops", false, "out-of-bounds SigOpCount");
 
-    if (fCheckPOW && fCheckMerkleRoot)
+    if (fCheckPOW && fCheckMerkleRoot && fCheckSig)
         block.fChecked = true;
 
     return true;
@@ -3726,8 +3741,14 @@ bool ContextualCheckBlockHeader(const CBlockHeader& block, CValidationState& sta
 
 bool ContextualCheckBlock(const CBlock& block, CValidationState& state, CBlockIndex * const pindexPrev)
 {
-    const int nHeight = pindexPrev == NULL ? 0 : pindexPrev->nHeight + 1;
     const Consensus::Params& consensusParams = Params().GetConsensus();
+    if (block.GetHash() == consensusParams.hashGenesisBlock)
+        return true;
+
+    if (!pindexPrev)
+        return state.DoS(100, error("%s: non-genesis block has null pindexPrev", __func__), REJECT_INVALID, "bad-prevblk");
+
+    const int nHeight = pindexPrev->nHeight + 1;
 
     // Start enforcing BIP113 (Median Time Past) using versionbits logic.
     int nLockTimeFlags = 0;
