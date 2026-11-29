@@ -226,6 +226,30 @@ BOOST_AUTO_TEST_CASE(checktxinputs_signed_overflow_prevention)
     // CRITICAL SECURITY INVARIANT: Total input value exceeding MAX_MONEY must be rejected without signed integer overflow
     BOOST_CHECK(!res);
     BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-txns-inputvalues-outofrange");
+
+    // Case 2 (Claude Red Team finding): Input value exceeding MAX_MONEY or near INT64_MAX
+    // must be rejected strictly BEFORE addition to eliminate signed integer overflow UB under GCC -O2
+    CMutableTransaction parentTxOverflow;
+    parentTxOverflow.nTime = 1000000;
+    parentTxOverflow.vout.resize(1);
+    parentTxOverflow.vout[0].nValue = std::numeric_limits<int64_t>::max() / 2; // strictly > MAX_MONEY
+    parentTxOverflow.vout[0].scriptPubKey = CScript() << OP_TRUE;
+    uint256 hashOverflow = parentTxOverflow.GetHash();
+    view.ModifyCoins(hashOverflow)->FromTx(parentTxOverflow, 100);
+
+    CMutableTransaction spendingTxOverflow;
+    spendingTxOverflow.nVersion = 1;
+    spendingTxOverflow.nTime = 2000000;
+    spendingTxOverflow.vin.resize(1);
+    spendingTxOverflow.vin[0].prevout = COutPoint(hashOverflow, 0);
+    spendingTxOverflow.vout.resize(1);
+    spendingTxOverflow.vout[0].nValue = 1000;
+    spendingTxOverflow.vout[0].scriptPubKey = CScript() << OP_TRUE;
+
+    CValidationState stateOverflow;
+    bool resOverflow = Consensus::CheckTxInputs(spendingTxOverflow, stateOverflow, view, 101, params);
+    BOOST_CHECK(!resOverflow);
+    BOOST_CHECK_EQUAL(stateOverflow.GetRejectReason(), "bad-txns-inputvalues-outofrange");
 }
 
 BOOST_AUTO_TEST_CASE(checktxinputs_deterministic_block_time)
