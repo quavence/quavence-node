@@ -20,6 +20,7 @@
 
 #include <atomic>
 #include <exception>
+#include <limits>
 #include <map>
 #include <stdint.h>
 #include <string>
@@ -254,5 +255,17 @@ template <typename Callable> void TraceThread(const char* name,  Callable func)
 }
 
 std::string CopyrightHolders(const std::string& strPrefix);
+
+inline uint64_t CalculateStakeEstimateSeconds(uint64_t nNetworkWeight, uint64_t nWeight)
+{
+    if (nWeight == 0 || nNetworkWeight == 0)
+        return 0;
+    const long double estimate = 1.0455L * 64.0L * static_cast<long double>(nNetworkWeight) / static_cast<long double>(nWeight);
+    if (estimate <= 0.0L)
+        return 0;
+    if (estimate >= static_cast<long double>(std::numeric_limits<uint64_t>::max()))
+        return std::numeric_limits<uint64_t>::max();
+    return static_cast<uint64_t>(estimate);
+}
 
 #endif // BITCOIN_UTIL_H

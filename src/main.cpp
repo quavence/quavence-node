@@ -2759,9 +2759,6 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
     if (total_block_out > total_block_in + arith_uint256(static_cast<uint64_t>(nSubsidy)))
         return state.DoS(100, error("ConnectBlock(): total block output exceeds inputs plus subsidy"), REJECT_INVALID, "bad-blk-inflation");
 
-    // Set proof-of-stake hash modifier
-    pindex->nStakeModifier = ComputeStakeModifier(pindex->pprev, block.IsProofOfStake() ? block.vtx[1].vin[0].prevout.hash : block.GetHash());
-
     if (!control.Wait())
         return state.DoS(100, false);
     int64_t nTime4 = GetTimeMicros(); nTimeVerify += nTime4 - nTime2;
@@ -2769,6 +2766,10 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
 
     if (fJustCheck)
         return true;
+
+    // Set proof-of-stake hash modifier only when actually connecting the block
+    pindex->nStakeModifier = ComputeStakeModifier(pindex->pprev, block.IsProofOfStake() ? block.vtx[1].vin[0].prevout.hash : block.GetHash());
+    setDirtyBlockIndex.insert(pindex);
 
     // Write undo information to disk
     if (pindex->GetUndoPos().IsNull() || !pindex->IsValid(BLOCK_VALID_SCRIPTS))
@@ -3259,7 +3260,8 @@ static bool ActivateBestChainStep(CValidationState& state, const CChainParams& c
         mempool.removeForReorg(pcoinsTip, chainActive.Tip()->nHeight + 1, STANDARD_LOCKTIME_VERIFY_FLAGS);
         LimitMempoolSize(mempool, GetArg("-maxmempool", DEFAULT_MAX_MEMPOOL_SIZE) * 1000000, GetArg("-mempoolexpiry", DEFAULT_MEMPOOL_EXPIRY) * 60 * 60);
     }
-    mempool.check(pcoinsTip);
+    const int64_t nMempoolBlockTime = chainActive.Tip() ? std::max<int64_t>(chainActive.Tip()->GetBlockTime() + 1, GetAdjustedTime()) : GetAdjustedTime();
+    mempool.check(pcoinsTip, nMempoolBlockTime);
 
     // Callbacks/notifications for a new best chain.
     if (fInvalidFound)
@@ -3622,7 +3624,13 @@ bool FindUndoPos(CValidationState &state, int nFile, CDiskBlockPos &pos, unsigne
     return true;
 }
 
-static bool CheckBlockSignature(const CBlock& block)
+bool IsBlockIndexDirty(const CBlockIndex* pindex)
+{
+    AssertLockHeld(cs_main);
+    return setDirtyBlockIndex.count(const_cast<CBlockIndex*>(pindex)) > 0;
+}
+
+bool CheckBlockSignature(const CBlock& block)
 {
     if (block.IsProofOfWork())
         return block.vchBlockSig.empty();
@@ -3818,7 +3826,7 @@ bool ContextualCheckBlockHeader(const CBlockHeader& block, CValidationState& sta
 
     // Check timestamp
     if (block.GetBlockTime() > FutureDrift(GetAdjustedTime()))
-        return state.DoS(50, error("%s: block timestamp too far in the future", __func__),
+        return state.Invalid(error("%s: block timestamp too far in the future", __func__),
                              REJECT_INVALID, "time-too-new");
 
     // Check timestamp against prev
@@ -5881,7 +5889,8 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
         mapAlreadyAskedFor.erase(inv.hash);
 
         if (!AlreadyHave(inv) && AcceptToMemoryPool(mempool, state, tx, true, &fMissingInputs)) {
-            mempool.check(pcoinsTip);
+            const int64_t nMempoolBlockTime = chainActive.Tip() ? std::max<int64_t>(chainActive.Tip()->GetBlockTime() + 1, GetAdjustedTime()) : GetAdjustedTime();
+            mempool.check(pcoinsTip, nMempoolBlockTime);
             RelayTransaction(tx);
             for (unsigned int i = 0; i < tx.vout.size(); i++) {
                 vWorkQueue.emplace_back(inv.hash, i);
@@ -5946,7 +5955,8 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
                             recentRejects->insert(orphanHash);
                         }
                     }
-                    mempool.check(pcoinsTip);
+                    const int64_t nOrphanMempoolBlockTime = chainActive.Tip() ? std::max<int64_t>(chainActive.Tip()->GetBlockTime() + 1, GetAdjustedTime()) : GetAdjustedTime();
+                    mempool.check(pcoinsTip, nOrphanMempoolBlockTime);
                 }
             }
 
