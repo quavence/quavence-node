@@ -12,9 +12,17 @@
 #include "script/standard.h"
 #include "arith_uint256.h"
 
+#include "pos.h"
+#include "pow.h"
 #include "primitives/block.h"
+#include "rpc/protocol.h"
+#include "rpc/register.h"
+#include "rpc/server.h"
 #include "test/test_bitcoin.h"
+#include "txmempool.h"
+#include "util.h"
 #include "utiltime.h"
+#include <univalue.h>
 
 #include <cstdio>
 
@@ -396,6 +404,285 @@ BOOST_AUTO_TEST_CASE(connectblock_inflation_invariant_rejected)
     // Invariant: net emission exceeds subsidy -> MUST reject with bad-blk-inflation
     BOOST_CHECK(!res);
     BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-blk-inflation");
+}
+
+
+BOOST_AUTO_TEST_CASE(connectblock_fjustcheck_does_not_mutate_stakemodifier)
+{
+    SelectParams(CBaseChainParams::REGTEST);
+    const CChainParams& chainparams = Params();
+
+    CMutableTransaction cb;
+    cb.nVersion = 1;
+    cb.nTime = 1700000000;
+    cb.vin.resize(1);
+    cb.vin[0].prevout.SetNull();
+    cb.vin[0].scriptSig = CScript() << 10 << CScriptNum(4);
+    cb.vout.resize(1);
+    cb.vout[0].nValue = 1 * COIN;
+    cb.vout[0].scriptPubKey = CScript() << OP_TRUE;
+
+    CBlock block;
+    block.nVersion = 7;
+    block.nTime = cb.nTime;
+    block.nBits = chainparams.GenesisBlock().nBits;
+    block.nNonce = 0;
+    uint256 hashPrev = uint256S("0x00000000000000000000000000000000000000000000000000000000000000aa");
+    block.hashPrevBlock = hashPrev;
+    block.vtx.push_back(cb);
+    bool mutated = false;
+    block.hashMerkleRoot = BlockMerkleRoot(block, &mutated);
+    BOOST_REQUIRE(!mutated);
+    while (!CheckProofOfWork(block.GetPoWHash(), block.nBits, chainparams.GetConsensus())) {
+        ++block.nNonce;
+    }
+
+    CCoinsView coinsDummy;
+    CCoinsViewCache viewCheck(&coinsDummy);
+    viewCheck.SetBestBlock(hashPrev);
+    CCoinsViewCache viewCommit(&coinsDummy);
+    viewCommit.SetBestBlock(hashPrev);
+
+    CBlockIndex pindexPrev;
+    pindexPrev.phashBlock = &hashPrev;
+    pindexPrev.nHeight = 9;
+    pindexPrev.nTime = block.nTime - 64;
+    pindexPrev.nStakeModifier = uint256S("0x1111111111111111111111111111111111111111111111111111111111111111");
+    pindexPrev.pprev = NULL;
+
+    uint256 hashBlock = block.GetHash();
+    const uint256 sentinelModifier = uint256S("0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef");
+
+    CBlockIndex pindex;
+    pindex.phashBlock = &hashBlock;
+    pindex.nHeight = 10;
+    pindex.nTime = block.nTime;
+    pindex.nBits = block.nBits;
+    pindex.pprev = &pindexPrev;
+    pindex.nStakeModifier = sentinelModifier;
+    // Pre-mark undo + valid scripts so dirty tracking strictly depends on stake modifier update
+    pindex.nUndoPos = 1;
+    pindex.nStatus = BLOCK_HAVE_UNDO | BLOCK_VALID_SCRIPTS;
+
+    const bool prevTxIndex = fTxIndex;
+    fTxIndex = false;
+    {
+        LOCK(cs_main);
+        mapBlockIndex[hashPrev] = &pindexPrev;
+        mapBlockIndex[hashBlock] = &pindex;
+
+        CValidationState stateCheck;
+        bool resCheck = ConnectBlock(block, stateCheck, &pindex, viewCheck, chainparams, true);
+        BOOST_CHECK_MESSAGE(resCheck, strprintf("ConnectBlock(fJustCheck=true) failed: %s", stateCheck.GetRejectReason()));
+        BOOST_CHECK_MESSAGE(pindex.nStakeModifier == sentinelModifier,
+                            "ConnectBlock(fJustCheck=true) MUST NOT mutate pindex->nStakeModifier");
+        BOOST_CHECK_MESSAGE(!IsBlockIndexDirty(&pindex),
+                            "ConnectBlock(fJustCheck=true) MUST NOT mark pindex dirty");
+
+        CValidationState stateCommit;
+        bool resCommit = ConnectBlock(block, stateCommit, &pindex, viewCommit, chainparams, false);
+        BOOST_CHECK_MESSAGE(resCommit, strprintf("ConnectBlock(fJustCheck=false) failed: %s", stateCommit.GetRejectReason()));
+
+        uint256 expectedModifier = ComputeStakeModifier(&pindexPrev, block.GetHash());
+        BOOST_CHECK_MESSAGE(pindex.nStakeModifier == expectedModifier,
+                            "ConnectBlock(fJustCheck=false) MUST compute and assign pindex->nStakeModifier");
+        BOOST_CHECK(pindex.nStakeModifier != sentinelModifier);
+        BOOST_CHECK_MESSAGE(IsBlockIndexDirty(&pindex),
+                            "ConnectBlock(fJustCheck=false) MUST add pindex to setDirtyBlockIndex");
+
+        mapBlockIndex.erase(hashPrev);
+        mapBlockIndex.erase(hashBlock);
+    }
+
+    fTxIndex = prevTxIndex;
+    UnloadBlockIndex();
+    SelectParams(CBaseChainParams::MAIN);
+}
+
+BOOST_AUTO_TEST_CASE(futuredrift_rejects_without_dos_penalty)
+{
+    SelectParams(CBaseChainParams::MAIN);
+    const CChainParams& chainparams = Params();
+    const int64_t mockNow = 1700000000; // Protocol V2+ active, FutureDrift = mockNow + 15
+    SetMockTime(mockNow);
+
+    uint256 hashPrev = uint256S("0x00000000000000000000000000000000000000000000000000000000000000bb");
+    CBlockIndex pindexPrev;
+    pindexPrev.phashBlock = &hashPrev;
+    pindexPrev.nHeight = 100; // Within PoW range so difficulty/PoS mask checks do not mask FutureDrift
+    pindexPrev.nTime = mockNow - 64;
+    pindexPrev.pprev = NULL;
+
+    // Attack: 3 consecutive headers with nTime = mockNow + 20 (> FutureDrift +15s)
+    for (int i = 0; i < 3; ++i) {
+        CBlockHeader header;
+        header.nVersion = 7;
+        header.hashPrevBlock = hashPrev;
+        header.nTime = static_cast<uint32_t>(mockNow + 20 + i);
+        header.nBits = 0x1e0ffff0;
+        header.nNonce = static_cast<uint32_t>(i);
+
+        CValidationState state;
+        bool ok = ContextualCheckBlockHeader(header, state, chainparams.GetConsensus(), &pindexPrev);
+        BOOST_CHECK_MESSAGE(!ok, "Header beyond FutureDrift (+15s) MUST be rejected");
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "time-too-new");
+        BOOST_CHECK_EQUAL(state.GetRejectCode(), REJECT_INVALID);
+
+        int nDoS = -1;
+        BOOST_CHECK(state.IsInvalid(nDoS));
+        BOOST_CHECK_EQUAL(nDoS, 0);
+        BOOST_CHECK(mapBlockIndex.find(header.GetHash()) == mapBlockIndex.end());
+    }
+
+    // Boundary check: nTime == mockNow + 15 MUST still be accepted by FutureDrift
+    CBlockHeader boundaryHeader;
+    boundaryHeader.nVersion = 7;
+    boundaryHeader.hashPrevBlock = hashPrev;
+    boundaryHeader.nTime = static_cast<uint32_t>(mockNow + 15);
+    boundaryHeader.nBits = 0x1e0ffff0;
+    boundaryHeader.nNonce = 99;
+    CValidationState boundaryState;
+    BOOST_CHECK(ContextualCheckBlockHeader(boundaryHeader, boundaryState, chainparams.GetConsensus(), &pindexPrev));
+
+    SetMockTime(0);
+}
+
+BOOST_AUTO_TEST_CASE(mempool_check_accepts_deterministic_block_time)
+{
+    SelectParams(CBaseChainParams::MAIN);
+    const CChainParams& chainparams = Params();
+    const int64_t mockWallClock = 1700000000;
+    const int64_t parentCoinTime = mockWallClock + 1000;
+    const int64_t deterministicBlockTime = parentCoinTime + 1;
+    SetMockTime(mockWallClock);
+
+    CCoinsView coinsDummy;
+    CCoinsViewCache view(&coinsDummy);
+
+    uint256 parentHash = uint256S("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    {
+        CCoinsModifier coins = view.ModifyCoins(parentHash);
+        coins->nVersion = 1;
+        coins->fCoinBase = false;
+        coins->nHeight = 100;
+        coins->nTime = static_cast<unsigned int>(parentCoinTime);
+        coins->vout.resize(1);
+        coins->vout[0].nValue = 10 * COIN;
+        coins->vout[0].scriptPubKey = CScript() << OP_TRUE;
+    }
+    uint256 hashTip = uint256S("0x00000000000000000000000000000000000000000000000000000000000000cc");
+    CBlockIndex pindexTip;
+    pindexTip.phashBlock = &hashTip;
+    pindexTip.nHeight = 100;
+    pindexTip.nTime = static_cast<unsigned int>(parentCoinTime);
+    pindexTip.pprev = NULL;
+    view.SetBestBlock(hashTip);
+
+    // Timeless v2 transaction relies on nBlockTime when nTime == 0
+    CMutableTransaction tx;
+    tx.nVersion = CTransaction::MAX_STANDARD_VERSION;
+    tx.nTime = 0;
+    tx.vin.resize(1);
+    tx.vin[0].prevout = COutPoint(parentHash, 0);
+    tx.vout.resize(1);
+    tx.vout[0].nValue = 9 * COIN; // 1 COIN fee (well above GetMinFee)
+    tx.vout[0].scriptPubKey = CScript() << OP_TRUE;
+
+    // Without nBlockTime (0 -> wall clock < parentCoinTime), CheckTxInputs rejects
+    CValidationState stateNoBlockTime;
+    BOOST_CHECK(!Consensus::CheckTxInputs(tx, stateNoBlockTime, view, 101, chainparams.GetConsensus(), 0));
+    BOOST_CHECK_EQUAL(stateNoBlockTime.GetRejectReason(), "bad-txns-time-earlier-than-input");
+
+    // With deterministic nBlockTime >= parentCoinTime, CheckTxInputs and CTxMemPool::check pass
+    CValidationState stateWithBlockTime;
+    BOOST_CHECK(Consensus::CheckTxInputs(tx, stateWithBlockTime, view, 101, chainparams.GetConsensus(), deterministicBlockTime));
+
+    CTxMemPool pool(CFeeRate(0));
+    pool.setSanityCheck(1.0);
+    TestMemPoolEntryHelper entry;
+    pool.addUnchecked(tx.GetHash(), entry.Fee(1 * COIN).Time(deterministicBlockTime).Height(100).FromTx(tx, &pool));
+
+    // Must use the provided deterministicBlockTime rather than wall clock (otherwise assert trips)
+    {
+        LOCK(cs_main);
+        mapBlockIndex[hashTip] = &pindexTip;
+        pool.check(&view, deterministicBlockTime);
+        mapBlockIndex.erase(hashTip);
+    }
+
+    SetMockTime(0);
+}
+
+BOOST_AUTO_TEST_CASE(stake_estimate_64bit_no_overflow)
+{
+    const uint64_t networkWeight = 100000000000ULL;
+    const uint64_t microStakeWeight = 1ULL;
+    const uint64_t estimate = CalculateStakeEstimateSeconds(networkWeight, microStakeWeight);
+
+    // 1.0455 * 64 * 100000000000 = 6691200000000 (> UINT32_MAX = 4294967295)
+    BOOST_CHECK_GT(estimate, static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()));
+    BOOST_CHECK_EQUAL(estimate, 6691200000000ULL);
+
+    // Zero-weight division guard (Fail-Closed)
+    BOOST_CHECK_EQUAL(CalculateStakeEstimateSeconds(networkWeight, 0ULL), 0ULL);
+    BOOST_CHECK_EQUAL(CalculateStakeEstimateSeconds(0ULL, microStakeWeight), 0ULL);
+
+    // Saturation guard for extreme uint64_t input
+    BOOST_CHECK_EQUAL(CalculateStakeEstimateSeconds(std::numeric_limits<uint64_t>::max(), 1ULL),
+                      std::numeric_limits<uint64_t>::max());
+}
+
+BOOST_AUTO_TEST_CASE(checkkernel_malformed_inputs_rejected)
+{
+    RegisterMiningRPCCommands(tableRPC);
+    BOOST_REQUIRE(tableRPC["checkkernel"] != NULL);
+    rpcfn_type fn = tableRPC["checkkernel"]->actor;
+
+    auto expectInvalidParam = [&](const UniValue& arrInputs, const std::string& label) {
+        UniValue params(UniValue::VARR);
+        params.push_back(arrInputs);
+        bool caught = false;
+        try {
+            fn(params, false);
+        } catch (const UniValue& err) {
+            caught = true;
+            const UniValue& code = find_value(err, "code");
+            BOOST_CHECK_MESSAGE(code.isNum() && code.get_int() == RPC_INVALID_PARAMETER,
+                                strprintf("%s: expected RPC_INVALID_PARAMETER (%d), got %s",
+                                          label, RPC_INVALID_PARAMETER, err.write()));
+        }
+        BOOST_CHECK_MESSAGE(caught, strprintf("%s: expected JSONRPCError to be thrown", label));
+    };
+
+    // Attack 7a: malformed non-hex txid + negative vout
+    {
+        UniValue inputs(UniValue::VARR);
+        UniValue item(UniValue::VOBJ);
+        item.push_back(Pair("txid", "zzzz"));
+        item.push_back(Pair("vout", -1));
+        inputs.push_back(item);
+        expectInvalidParam(inputs, "non-hex txid with negative vout");
+    }
+
+    // Attack 7b: short hex txid (< 64 hex chars)
+    {
+        UniValue inputs(UniValue::VARR);
+        UniValue item(UniValue::VOBJ);
+        item.push_back(Pair("txid", "abcdef"));
+        item.push_back(Pair("vout", 0));
+        inputs.push_back(item);
+        expectInvalidParam(inputs, "short hex txid");
+    }
+
+    // Attack 7c: valid 64-hex txid with negative vout
+    {
+        UniValue inputs(UniValue::VARR);
+        UniValue item(UniValue::VOBJ);
+        item.push_back(Pair("txid", "0000000000000000000000000000000000000000000000000000000000000001"));
+        item.push_back(Pair("vout", -1));
+        inputs.push_back(item);
+        expectInvalidParam(inputs, "negative vout");
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

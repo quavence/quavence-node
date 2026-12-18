@@ -788,7 +788,10 @@ bool WalletModel::setWalletLocked(bool locked, const SecureString &passPhrase)
     if(locked)
     {
         // Lock
-        return wallet->Lock();
+        bool fLocked = wallet->Lock();
+        if (fLocked)
+            fWalletUnlockStakingOnly = false;
+        return fLocked;
     }
     else
     {
@@ -883,45 +886,57 @@ void WalletModel::unsubscribeFromCoreSignals()
 WalletModel::UnlockContext WalletModel::requestUnlock()
 {
     bool was_locked = getEncryptionStatus() == Locked;
+    bool was_staking_only = (!was_locked) && fWalletUnlockStakingOnly;
 
-    if ((!was_locked) && fWalletUnlockStakingOnly)
+    if (was_staking_only)
     {
-    	setWalletLocked(true);
+        setWalletLocked(true);
         was_locked = getEncryptionStatus() == Locked;
-
     }
 
-    if(was_locked)
+    if (was_locked)
     {
         // Request UI to unlock wallet
         Q_EMIT requireUnlock();
     }
-    // If wallet is still locked, unlock was failed or cancelled, mark context as invalid
-    bool valid = getEncryptionStatus() != Locked;
+    // If wallet is still locked, or unlocked for staking only, mark context as invalid
+    bool valid = (getEncryptionStatus() != Locked) && !fWalletUnlockStakingOnly;
 
-    return UnlockContext(this, valid, was_locked && !fWalletUnlockStakingOnly);
+    return UnlockContext(this, valid, was_locked, was_staking_only);
 }
 
-WalletModel::UnlockContext::UnlockContext(WalletModel *wallet, bool valid, bool relock):
+WalletModel::UnlockContext::UnlockContext(WalletModel *wallet, bool valid, bool relock, bool was_staking_only):
         wallet(wallet),
         valid(valid),
-        relock(relock)
+        relock(relock),
+        was_staking_only(was_staking_only)
 {
 }
 
 WalletModel::UnlockContext::~UnlockContext()
 {
-    if(valid && relock)
+    if (valid && relock)
     {
-        wallet->setWalletLocked(true);
+        if (was_staking_only) {
+            fWalletUnlockStakingOnly = true;
+            wallet->updateStatus();
+        } else {
+            wallet->setWalletLocked(true);
+        }
     }
 }
 
 void WalletModel::UnlockContext::CopyFrom(const UnlockContext& rhs)
 {
+    if (this == &rhs)
+        return;
     // Transfer context; old object no longer relocks wallet
-    *this = rhs;
+    wallet = rhs.wallet;
+    valid = rhs.valid;
+    relock = rhs.relock;
+    was_staking_only = rhs.was_staking_only;
     rhs.relock = false;
+    rhs.was_staking_only = false;
 }
 
 bool WalletModel::getPubKey(const CKeyID &address, CPubKey& vchPubKeyOut) const

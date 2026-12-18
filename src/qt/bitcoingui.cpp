@@ -36,7 +36,9 @@
 #include "ui_interface.h"
 #include "util.h"
 
+#include <algorithm>
 #include <iostream>
+#include <limits>
 
 #include <QAction>
 #include <QApplication>
@@ -1172,26 +1174,28 @@ void BitcoinGUI::updateStakingIcon()
 
     if (nLastCoinStakeSearchInterval && nWeight)
     {
-    	uint64_t nWeight = this->nWeight;
-    	uint64_t nNetworkWeight = 1.1429 * GetPoSKernelPS();
-    	unsigned nEstimateTime = 1.0455 * 64 * nNetworkWeight / nWeight;
+        uint64_t nWeight = this->nWeight;
+        uint64_t nNetworkWeight = 1.1429 * GetPoSKernelPS();
+        uint64_t nEstimateTime = CalculateStakeEstimateSeconds(nNetworkWeight, nWeight);
 
         QString text;
         if (nEstimateTime < 60)
         {
-            text = tr("%n second(s)", "", nEstimateTime);
+            text = tr("%n second(s)", "", static_cast<int>(nEstimateTime));
         }
         else if (nEstimateTime < 60*60)
         {
-            text = tr("%n minute(s)", "", nEstimateTime/60);
+            text = tr("%n minute(s)", "", static_cast<int>(nEstimateTime / 60));
         }
         else if (nEstimateTime < 24*60*60)
         {
-            text = tr("%n hour(s)", "", nEstimateTime/(60*60));
+            text = tr("%n hour(s)", "", static_cast<int>(nEstimateTime / (60*60)));
         }
         else
         {
-            text = tr("%n day(s)", "", nEstimateTime/(60*60*24));
+            uint64_t nDays = nEstimateTime / (60ULL * 60ULL * 24ULL);
+            int nDaysClamped = static_cast<int>(std::min<uint64_t>(nDays, static_cast<uint64_t>(std::numeric_limits<int>::max())));
+            text = tr("%n day(s)", "", nDaysClamped);
         }
 
         nWeight /= COIN;
