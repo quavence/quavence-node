@@ -5,8 +5,10 @@
 #include <blockencodings.h>
 #include <consensus/merkle.h>
 #include <chainparams.h>
+#include <key.h>
 #include <pow.h>
 #include <random.h>
+#include <script/standard.h>
 
 #include <test/test_bitcoin.h>
 
@@ -320,6 +322,152 @@ BOOST_AUTO_TEST_CASE(TransactionsRequestSerializationTest) {
     BOOST_CHECK_EQUAL(req1.indexes[1], req2.indexes[1]);
     BOOST_CHECK_EQUAL(req1.indexes[2], req2.indexes[2]);
     BOOST_CHECK_EQUAL(req1.indexes[3], req2.indexes[3]);
+}
+
+
+static CBlock BuildSignedPoSBlockTestCase(CKey& keyOut) {
+    keyOut.MakeNewKey(true);
+    const CPubKey pubkey = keyOut.GetPubKey();
+
+    CBlock block;
+    block.nVersion = 7;
+    block.nTime = 1700000000 & ~Params().GetConsensus().nStakeTimestampMask;
+    block.hashPrevBlock = GetRandHash();
+    block.nBits = Params().GenesisBlock().nBits;
+    block.nNonce = 0;
+
+    // vtx[0]: PoS coinbase with empty output
+    CMutableTransaction coinbase;
+    coinbase.nVersion = 1;
+    coinbase.nTime = block.nTime;
+    coinbase.vin.resize(1);
+    coinbase.vin[0].prevout.SetNull();
+    coinbase.vin[0].scriptSig = CScript() << 100 << CScriptNum(4);
+    coinbase.vout.resize(1);
+    coinbase.vout[0].SetEmpty();
+    block.vtx.push_back(coinbase);
+
+    // vtx[1]: PoS coinstake with empty vout[0] and TX_PUBKEY vout[1]
+    CMutableTransaction coinstake;
+    coinstake.nVersion = 1;
+    coinstake.nTime = block.nTime;
+    coinstake.vin.resize(1);
+    coinstake.vin[0].prevout = COutPoint(GetRandHash(), 0);
+    coinstake.vout.resize(2);
+    coinstake.vout[0].SetEmpty();
+    coinstake.vout[1].nValue = 10 * COIN;
+    coinstake.vout[1].scriptPubKey = CScript() << ToByteVector(pubkey) << OP_CHECKSIG;
+    block.vtx.push_back(coinstake);
+
+    bool mutated = false;
+    block.hashMerkleRoot = BlockMerkleRoot(block, &mutated);
+    assert(!mutated);
+    assert(block.IsProofOfStake());
+
+    bool signedOk = keyOut.Sign(block.GetHash(), block.vchBlockSig);
+    assert(signedOk);
+    assert(block.vchBlockSig.size() <= 73);
+    return block;
+}
+
+BOOST_AUTO_TEST_CASE(compactblock_oversized_vchblocksig_rejected)
+{
+    CTxMemPool pool(CFeeRate(0));
+    CBlock block(BuildBlockTestCase());
+
+    // Attack 3a: 74-byte signature (> 73 cap) MUST be rejected with READ_STATUS_INVALID
+    {
+        TestHeaderAndShortIDs shortIDs(block);
+        shortIDs.vchBlockSig.assign(74, 0x30);
+
+        CDataStream stream(SER_NETWORK, PROTOCOL_VERSION);
+        stream << shortIDs;
+        CBlockHeaderAndShortTxIDs wireBlock;
+        stream >> wireBlock;
+
+        PartiallyDownloadedBlock partialBlock(&pool);
+        BOOST_CHECK_EQUAL(partialBlock.InitData(wireBlock), READ_STATUS_INVALID);
+    }
+
+    // Attack 3b: 10000-byte amplification signature MUST be rejected with READ_STATUS_INVALID
+    {
+        TestHeaderAndShortIDs shortIDs(block);
+        shortIDs.vchBlockSig.assign(10000, 0x30);
+
+        CDataStream stream(SER_NETWORK, PROTOCOL_VERSION);
+        stream << shortIDs;
+        CBlockHeaderAndShortTxIDs wireBlock;
+        stream >> wireBlock;
+
+        PartiallyDownloadedBlock partialBlock(&pool);
+        BOOST_CHECK_EQUAL(partialBlock.InitData(wireBlock), READ_STATUS_INVALID);
+    }
+
+    // Boundary check: exact 73-byte signature MUST pass the size check in InitData()
+    {
+        TestHeaderAndShortIDs shortIDs(block);
+        shortIDs.vchBlockSig.assign(73, 0x30);
+
+        CDataStream stream(SER_NETWORK, PROTOCOL_VERSION);
+        stream << shortIDs;
+        CBlockHeaderAndShortTxIDs wireBlock;
+        stream >> wireBlock;
+
+        PartiallyDownloadedBlock partialBlock(&pool);
+        BOOST_CHECK_EQUAL(partialBlock.InitData(wireBlock), READ_STATUS_OK);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(compactblock_bad_pos_signature_returns_failed_fallback)
+{
+    CTxMemPool pool(CFeeRate(0));
+    CKey stakeKey;
+    CBlock posBlock(BuildSignedPoSBlockTestCase(stakeKey));
+
+    // Positive control: validly signed PoS compact block reconstructs with READ_STATUS_OK
+    {
+        CBlockHeaderAndShortTxIDs shortIDs(posBlock);
+        PartiallyDownloadedBlock partialBlock(&pool);
+        BOOST_REQUIRE_EQUAL(partialBlock.InitData(shortIDs), READ_STATUS_OK);
+
+        CBlock reconstructed;
+        std::vector<CTransaction> missing;
+        missing.push_back(posBlock.vtx[1]);
+        BOOST_CHECK_EQUAL(partialBlock.FillBlock(reconstructed, missing), READ_STATUS_OK);
+    }
+
+    // Attack 4a: mutated PoS signature MUST return READ_STATUS_FAILED (triggering GETDATA fallback)
+    {
+        CBlock tampered = posBlock;
+        tampered.vchBlockSig.back() ^= 0xff;
+        CBlockHeaderAndShortTxIDs shortIDs(tampered);
+
+        PartiallyDownloadedBlock partialBlock(&pool);
+        BOOST_REQUIRE_EQUAL(partialBlock.InitData(shortIDs), READ_STATUS_OK);
+
+        CBlock reconstructed;
+        std::vector<CTransaction> missing;
+        missing.push_back(tampered.vtx[1]);
+        ReadStatus status = partialBlock.FillBlock(reconstructed, missing);
+        BOOST_CHECK_EQUAL(status, READ_STATUS_FAILED);
+        BOOST_CHECK(status != READ_STATUS_OK);
+        BOOST_CHECK(status != READ_STATUS_CHECKBLOCK_FAILED);
+    }
+
+    // Attack 4b: empty PoS signature MUST also return READ_STATUS_FAILED
+    {
+        CBlock emptySig = posBlock;
+        emptySig.vchBlockSig.clear();
+        CBlockHeaderAndShortTxIDs shortIDs(emptySig);
+
+        PartiallyDownloadedBlock partialBlock(&pool);
+        BOOST_REQUIRE_EQUAL(partialBlock.InitData(shortIDs), READ_STATUS_OK);
+
+        CBlock reconstructed;
+        std::vector<CTransaction> missing;
+        missing.push_back(emptySig.vtx[1]);
+        BOOST_CHECK_EQUAL(partialBlock.FillBlock(reconstructed, missing), READ_STATUS_FAILED);
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

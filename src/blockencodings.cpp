@@ -53,6 +53,10 @@ ReadStatus PartiallyDownloadedBlock::InitData(const CBlockHeaderAndShortTxIDs& c
     if (cmpctblock.shorttxids.size() + cmpctblock.prefilledtxn.size() > MAX_BLOCK_SIZE / MIN_TRANSACTION_SIZE)
         return READ_STATUS_INVALID;
 
+    static constexpr size_t MAX_COMPACT_BLOCK_SIG_SIZE = 73;
+    if (cmpctblock.vchBlockSig.size() > MAX_COMPACT_BLOCK_SIG_SIZE)
+        return READ_STATUS_INVALID;
+
     assert(header.IsNull() && txn_available.empty());
     header = cmpctblock.header;
     vchBlockSig = cmpctblock.vchBlockSig;
@@ -162,13 +166,19 @@ ReadStatus PartiallyDownloadedBlock::FillBlock(CBlock& block, const std::vector<
         return READ_STATUS_INVALID;
 
     CValidationState state;
-    if (!CheckBlock(block, state, Params().GetConsensus())) {
+    if (!CheckBlock(block, state, Params().GetConsensus(), true, true, false)) {
         // TODO: We really want to just check merkle tree manually here,
         // but that is expensive, and CheckBlock caches a block's
         // "checked-status" (in the CBlock?). CBlock should be able to
         // check its own merkle root and cache that check.
         if (state.CorruptionPossible())
             return READ_STATUS_FAILED; // Possible Short ID collision
+        return READ_STATUS_CHECKBLOCK_FAILED;
+    }
+
+    if (!CheckBlockSignature(block)) {
+        if (block.IsProofOfStake())
+            return READ_STATUS_FAILED;
         return READ_STATUS_CHECKBLOCK_FAILED;
     }
 
