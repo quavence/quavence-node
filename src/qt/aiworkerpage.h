@@ -146,6 +146,11 @@ private:
     QJsonArray accumulatedToolCalls;
     QList<QJsonObject> pendingStreamToolCallsFrames;
     QJsonObject currentTaskUsage;
+    int currentTaskMaxTokens;
+    QJsonObject currentTaskResponseFormat;
+    QString currentInferenceFinishReason;
+    bool currentInferenceStreamComplete;
+    bool currentInferenceSawDoneMarker;
 
     // Tier 2 Diffusion Engine (FLUX.1-schnell via ComfyUI)
     bool isDiffusionEnabled;
@@ -199,6 +204,7 @@ private:
     QJsonObject buildRuntimeAttestation() const;
     QString computeHmacSha256(const QString &key, const QString &data) const;
     QString canonicalJson(const QJsonObject &obj) const;
+    QJsonObject buildExternalInferenceGeneration() const;
     QJsonObject parseTaskJsonOutput(const QString &rawText, const QString &taskType);
 };
 
