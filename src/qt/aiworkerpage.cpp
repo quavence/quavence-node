@@ -150,6 +150,9 @@ AIWorkerPage::AIWorkerPage(const PlatformStyle *platformStyle, QWidget *parent) 
     isStreamFlushing(false),
     isStreamFinishing(false),
     currentTaskToolChoice(QJsonValue::Undefined),
+    currentTaskMaxTokens(4096),
+    currentInferenceStreamComplete(false),
+    currentInferenceSawDoneMarker(false),
     isDiffusionEnabled(false),
     isDiffusionOnline(false),
     diffusionEndpointUrl("http://127.0.0.1:8188"),
@@ -1214,6 +1217,7 @@ void AIWorkerPage::sendHubHeartbeat()
     caps["embeddings"] = isRuntimeOnline;
     caps["vision"] = isRuntimeOnline;
     caps["diffusion"] = isDiffusionEnabled && isDiffusionOnline;
+    caps["output_integrity"] = true;
     payload["capabilities"] = caps;
 
     if (isDiffusionEnabled) {
@@ -1308,6 +1312,7 @@ void AIWorkerPage::pollHubTask()
     payload["runtime_attestation"] = buildRuntimeAttestation();
     QJsonObject capabilities;
     capabilities["streaming"] = true;
+    capabilities["output_integrity"] = true;
     payload["capabilities"] = capabilities;
 
     QByteArray body = QJsonDocument(payload).toJson(QJsonDocument::Compact);
@@ -1366,6 +1371,12 @@ void AIWorkerPage::onHubClaimReply(QNetworkReply *reply)
                 if (taskObj.contains("result_json") && taskObj["result_json"].isObject()) {
                     resultJson = taskObj["result_json"].toObject();
                 }
+                if (!resultJson.contains("max_tokens") && taskObj.contains("max_tokens")) {
+                    resultJson["max_tokens"] = taskObj["max_tokens"];
+                }
+                if (!resultJson.contains("response_format") && taskObj.contains("response_format") && taskObj["response_format"].isObject()) {
+                    resultJson["response_format"] = taskObj["response_format"].toObject();
+                }
 
                 bool isControl = taskObj.value("is_control_task").toBool(false);
 
@@ -1420,6 +1431,11 @@ void AIWorkerPage::dispatchTask(const QString &taskId, const QString &taskType,
     accumulatedToolCalls = QJsonArray();
     pendingStreamToolCallsFrames.clear();
     currentTaskUsage = QJsonObject();
+    currentTaskMaxTokens = 4096;
+    currentTaskResponseFormat = QJsonObject();
+    currentInferenceFinishReason.clear();
+    currentInferenceStreamComplete = false;
+    currentInferenceSawDoneMarker = false;
 
     currentTaskStreamRequested = resultJson.value("stream_requested").toBool(false) ||
                                 resultJson.value("stream").toBool(false) ||
@@ -1458,12 +1474,44 @@ void AIWorkerPage::dispatchTask(const QString &taskId, const QString &taskType,
         structuredMessages = resultJson["messages"].toArray();
     }
 
-    // Strict validation and extraction of tools array and tool_choice
+    // Strict validation and extraction of tools array, tool_choice, max_tokens and response_format
     if (resultJson.contains("tools") && resultJson["tools"].isArray()) {
         currentTaskTools = resultJson["tools"].toArray();
     }
     if (resultJson.contains("tool_choice")) {
         currentTaskToolChoice = resultJson["tool_choice"];
+    }
+    if (resultJson.contains("response_format") && resultJson["response_format"].isObject()) {
+        currentTaskResponseFormat = resultJson["response_format"].toObject();
+    }
+    int parsedMaxTokens = 0;
+    if (resultJson.contains("max_tokens")) {
+        const QJsonValue mtVal = resultJson.value("max_tokens");
+        if (mtVal.isDouble()) {
+            double d = mtVal.toDouble(-1.0);
+            if (d >= 1.0 && d == static_cast<double>(static_cast<int>(d))) {
+                parsedMaxTokens = static_cast<int>(d);
+            }
+        } else if (mtVal.isString()) {
+            bool ok = false;
+            int v = mtVal.toString().trimmed().toInt(&ok);
+            if (ok && v >= 1) {
+                parsedMaxTokens = v;
+            }
+        }
+    }
+    if (taskType == "TASK_EXTERNAL_INFERENCE") {
+        if (parsedMaxTokens < 1) {
+            logMessage(QString("Fail-Closed: External inference task %1 missing valid max_tokens. Reporting failure.").arg(taskId), "WARN");
+            QJsonObject failDetails;
+            failDetails["error"] = "inference_output_budget_missing_or_invalid";
+            failDetails["task_type"] = taskType;
+            reportTaskFailure(taskId, "inference_output_budget_missing_or_invalid", "External inference task missing valid max_tokens", failDetails);
+            return;
+        }
+        currentTaskMaxTokens = parsedMaxTokens;
+    } else {
+        currentTaskMaxTokens = (parsedMaxTokens >= 1) ? parsedMaxTokens : 4096;
     }
 
     if (userPrompt.isEmpty() && structuredMessages.isEmpty()) {
@@ -1779,6 +1827,7 @@ void AIWorkerPage::onInferenceReadyRead(QNetworkReply *reply)
         if (line.startsWith("data:")) {
             QString dataStr = line.mid(5).trimmed();
             if (dataStr == "[DONE]") {
+                currentInferenceSawDoneMarker = true;
                 if (streamBatchTimer && streamBatchTimer->isActive()) {
                     streamBatchTimer->stop();
                 }
@@ -1796,10 +1845,16 @@ void AIWorkerPage::onInferenceReadyRead(QNetworkReply *reply)
                     syntheticUsage["eval_count"] = extractJsonInt(chunkObj.value("eval_count"));
                     currentTaskUsage = syntheticUsage;
                 }
+                if (chunkObj.value("done_reason").isString() && !chunkObj.value("done_reason").toString().trimmed().isEmpty()) {
+                    currentInferenceFinishReason = chunkObj.value("done_reason").toString().trimmed();
+                }
                 if (chunkObj.contains("choices") && chunkObj["choices"].isArray()) {
                     QJsonArray choices = chunkObj["choices"].toArray();
                     if (!choices.isEmpty()) {
                         QJsonObject choice = choices[0].toObject();
+                        if (choice.value("finish_reason").isString() && !choice.value("finish_reason").toString().trimmed().isEmpty()) {
+                            currentInferenceFinishReason = choice.value("finish_reason").toString().trimmed();
+                        }
                         if (choice.contains("delta") && choice["delta"].isObject()) {
                             QJsonObject deltaObj = choice["delta"].toObject();
                             QString delta = deltaObj.value("content").toString();
@@ -1861,8 +1916,11 @@ void AIWorkerPage::executeInference(const QString &systemPrompt, const QString &
     bodyObj["model"] = currentModelName;
     bodyObj["messages"] = messages;
     bodyObj["temperature"] = 0.2;
-    bodyObj["max_tokens"] = 2048;
+    bodyObj["max_tokens"] = currentTaskMaxTokens > 0 ? currentTaskMaxTokens : 4096;
     bodyObj["stream"] = currentTaskStreamRequested;
+    if (!currentTaskResponseFormat.isEmpty()) {
+        bodyObj["response_format"] = currentTaskResponseFormat;
+    }
     if (currentTaskStreamRequested) {
         QJsonObject streamOptions;
         streamOptions["include_usage"] = true;
@@ -1883,6 +1941,10 @@ void AIWorkerPage::executeInference(const QString &systemPrompt, const QString &
     QJsonObject kwargs;
     kwargs["enable_thinking"] = false;
     bodyObj["chat_template_kwargs"] = kwargs;
+
+    currentInferenceFinishReason.clear();
+    currentInferenceStreamComplete = false;
+    currentInferenceSawDoneMarker = false;
 
     if (currentTaskStreamRequested) {
         isTaskStreaming = true;
@@ -1955,7 +2017,9 @@ void AIWorkerPage::onInferenceReply(QNetworkReply *reply)
                 QString trailing = QString::fromUtf8(streamReadBuffer).trimmed();
                 if (trailing.startsWith("data:")) {
                     QString dataStr = trailing.mid(5).trimmed();
-                    if (dataStr != "[DONE]") {
+                    if (dataStr == "[DONE]") {
+                        currentInferenceSawDoneMarker = true;
+                    } else {
                         QJsonDocument chunkDoc = QJsonDocument::fromJson(dataStr.toUtf8());
                         if (chunkDoc.isObject()) {
                             QJsonObject chunkObj = chunkDoc.object();
@@ -1966,10 +2030,16 @@ void AIWorkerPage::onInferenceReply(QNetworkReply *reply)
                                 syntheticUsage["eval_count"] = extractJsonInt(chunkObj.value("eval_count"));
                                 currentTaskUsage = syntheticUsage;
                             }
+                            if (chunkObj.value("done_reason").isString() && !chunkObj.value("done_reason").toString().trimmed().isEmpty()) {
+                                currentInferenceFinishReason = chunkObj.value("done_reason").toString().trimmed();
+                            }
                             if (chunkObj.contains("choices") && chunkObj["choices"].isArray()) {
                                 QJsonArray choices = chunkObj["choices"].toArray();
                                 if (!choices.isEmpty()) {
                                     QJsonObject choice = choices[0].toObject();
+                                    if (choice.value("finish_reason").isString() && !choice.value("finish_reason").toString().trimmed().isEmpty()) {
+                                        currentInferenceFinishReason = choice.value("finish_reason").toString().trimmed();
+                                    }
                                     if (choice.contains("delta") && choice["delta"].isObject()) {
                                         QJsonObject deltaObj = choice["delta"].toObject();
                                         QString delta = deltaObj.value("content").toString();
@@ -2000,6 +2070,11 @@ void AIWorkerPage::onInferenceReply(QNetworkReply *reply)
             }
 
             outputText = accumulatedStreamText;
+            if (!accumulatedToolCalls.isEmpty() && currentInferenceFinishReason.isEmpty()) {
+                currentInferenceFinishReason = "tool_calls";
+            }
+            finishReason = currentInferenceFinishReason;
+            currentInferenceStreamComplete = !currentInferenceFinishReason.isEmpty() && currentInferenceSawDoneMarker;
         } else {
             QByteArray rawData = reply->readAll();
             QJsonDocument doc = QJsonDocument::fromJson(rawData);
@@ -2017,7 +2092,10 @@ void AIWorkerPage::onInferenceReply(QNetworkReply *reply)
                     QJsonArray choices = root["choices"].toArray();
                     if (!choices.isEmpty()) {
                         QJsonObject choice = choices[0].toObject();
-                        finishReason = choice.value("finish_reason").toString();
+                        finishReason = choice.value("finish_reason").toString().trimmed();
+                        if (!finishReason.isEmpty()) {
+                            currentInferenceFinishReason = finishReason;
+                        }
                         if (choice.contains("message")) {
                             QJsonObject msg = choice["message"].toObject();
                             // Check tool_calls in message
@@ -2040,6 +2118,11 @@ void AIWorkerPage::onInferenceReply(QNetworkReply *reply)
                         }
                     }
                 }
+                if (!accumulatedToolCalls.isEmpty() && currentInferenceFinishReason.isEmpty()) {
+                    currentInferenceFinishReason = "tool_calls";
+                    finishReason = "tool_calls";
+                }
+                currentInferenceStreamComplete = !currentInferenceFinishReason.isEmpty();
             }
         }
 
@@ -2126,17 +2209,49 @@ void AIWorkerPage::onInferenceReply(QNetworkReply *reply)
     reply->deleteLater();
 }
 
+QJsonObject AIWorkerPage::buildExternalInferenceGeneration() const
+{
+    const QString finishReason = currentInferenceFinishReason.trimmed();
+    const bool validFinishReason = (finishReason == "stop" ||
+                                    finishReason == "length" ||
+                                    finishReason == "tool_calls" ||
+                                    finishReason == "content_filter");
+
+    QString outputIntegrity;
+    if (!currentInferenceStreamComplete) {
+        outputIntegrity = "transport_incomplete";
+    } else if (finishReason == "length") {
+        outputIntegrity = "limit_reached";
+    } else if (validFinishReason) {
+        outputIntegrity = "complete";
+    } else {
+        outputIntegrity = "provider_error";
+    }
+
+    QJsonObject generation;
+    generation["max_output_tokens"] = currentTaskMaxTokens;
+    generation["stream_complete"] = currentInferenceStreamComplete;
+    generation["stream_done_marker"] = currentInferenceSawDoneMarker;
+    generation["finish_reason"] = finishReason.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(finishReason);
+    generation["output_integrity"] = outputIntegrity;
+    generation["usage"] = currentTaskUsage.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(currentTaskUsage);
+    return generation;
+}
+
 QJsonObject AIWorkerPage::parseTaskJsonOutput(const QString &rawText, const QString &taskType)
 {
     // Tool calls priority: if accumulatedToolCalls is non-empty, return tool_calls payload
     if (!accumulatedToolCalls.isEmpty()) {
         QJsonObject result;
         result["tool_calls"] = accumulatedToolCalls;
-        result["finish_reason"] = "tool_calls";
+        result["finish_reason"] = currentInferenceFinishReason.isEmpty() ? "tool_calls" : currentInferenceFinishReason;
         if (!rawText.trimmed().isEmpty()) {
             result["content"] = rawText.trimmed();
         } else {
             result["content"] = QJsonValue(QJsonValue::Null);
+        }
+        if (taskType == "TASK_EXTERNAL_INFERENCE") {
+            result["generation"] = buildExternalInferenceGeneration();
         }
         if (!currentTurnInput.isEmpty()) {
             result["turn_input"] = currentTurnInput;
@@ -2145,9 +2260,12 @@ QJsonObject AIWorkerPage::parseTaskJsonOutput(const QString &rawText, const QStr
     }
 
     if (taskType == "TASK_EXTERNAL_INFERENCE") {
+        const QString trimmed = rawText.trimmed();
         QJsonObject result;
-        result["response"] = rawText.trimmed();
-        result["summary"] = rawText.trimmed().left(4000);
+        result["content"] = trimmed;
+        result["response"] = trimmed;
+        result["summary"] = trimmed.left(4000);
+        result["generation"] = buildExternalInferenceGeneration();
         if (!currentTurnInput.isEmpty()) {
             result["turn_input"] = currentTurnInput;
         }
