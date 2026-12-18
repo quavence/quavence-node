@@ -1003,6 +1003,26 @@ UniValue checkkernel(const UniValue& params, bool fHelp)
         UniValue inputs = params[0].get_array();
         bool fCreateBlockTemplate = params.size() > 1 ? params[1].get_bool() : false;
 
+        std::vector<COutPoint> vInputs;
+        vInputs.reserve(inputs.size());
+        for (unsigned int idx = 0; idx < inputs.size(); idx++) {
+            const UniValue& input = inputs[idx];
+            if (!input.isObject())
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter, expected object");
+            const UniValue& o = input.get_obj();
+
+            uint256 hashTx = ParseHashV(find_value(o, "txid"), "txid");
+
+            const UniValue& vout_v = find_value(o, "vout");
+            if (!vout_v.isNum())
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter, missing vout key");
+            int nOutput = vout_v.get_int();
+            if (nOutput < 0)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "vout must be non-negative");
+
+            vInputs.emplace_back(hashTx, static_cast<uint32_t>(nOutput));
+        }
+
         if (vNodes.empty())
             throw JSONRPCError(-9, "BlackCoin is not connected!");
 
@@ -1011,30 +1031,15 @@ UniValue checkkernel(const UniValue& params, bool fHelp)
 
         COutPoint kernel;
         CBlockIndex* pindexPrev = chainActive.Tip();
+        if (!pindexPrev)
+            throw JSONRPCError(RPC_INTERNAL_ERROR, "Chain tip not available");
         CBlockHeader blockHeader = pindexPrev->GetBlockHeader();
         unsigned int nBits = GetNextTargetRequired(pindexPrev, &blockHeader, Params().GetConsensus(), true);
         int64_t nTime = GetAdjustedTime();
-        nTime &= ~Params().GetConsensus().nStakeTimestampMask;
+        if (Params().GetConsensus().IsProtocolV2(nTime))
+            nTime &= ~Params().GetConsensus().nStakeTimestampMask;
 
-        for (unsigned int idx = 0; idx < inputs.size(); idx++) {
-            const UniValue& input = inputs[idx];
-            const UniValue& o = input.get_obj();
-
-            const UniValue& txid_v = find_value(o, "txid");
-            if (!txid_v.isStr())
-                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter, missing txid key");
-            string txid = txid_v.get_str();
-            if (!IsHex(txid))
-                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter, expected hex txid");
-
-            const UniValue& vout_v = find_value(o, "vout");
-            if (!vout_v.isNum())
-                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter, missing vout key");
-            int nOutput = vout_v.get_int();
-            if (nOutput < 0)
-                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter, vout must be positive");
-
-            COutPoint cInput(uint256S(txid), nOutput);
+        for (const COutPoint& cInput : vInputs) {
             if (CheckKernel(pindexPrev, nBits, nTime, cInput))
             {
                 kernel = cInput;

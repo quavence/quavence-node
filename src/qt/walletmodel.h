@@ -188,7 +188,7 @@ public:
     class UnlockContext
     {
     public:
-        UnlockContext(WalletModel *wallet, bool valid, bool relock);
+        UnlockContext(WalletModel *wallet, bool valid, bool relock, bool was_staking_only = false);
         ~UnlockContext();
 
         bool isValid() const { return valid; }
@@ -200,6 +200,7 @@ public:
         WalletModel *wallet;
         bool valid;
         mutable bool relock; // mutable, as it can be set to false by copying
+        mutable bool was_staking_only; // mutable, as ownership transfers on copy
 
         void CopyFrom(const UnlockContext& rhs);
     };
